@@ -259,6 +259,9 @@ impl Sandbox {
         record_startup_result(&trace, "front_door.system_service_restriction", || {
             ensure_system_service_restriction_enforced(&config.policy, backend)
         })?;
+        record_startup_result(&trace, "front_door.syscall_filtering", || {
+            ensure_syscall_filtering_enforced(&config.policy, backend)
+        })?;
 
         let agent_symlinks =
             record_startup_result(&trace, "support_files.agent_workspace", || {
@@ -1092,6 +1095,37 @@ fn rootless_mxc_proxy(
         )
 }
 
+/// Refuse `process.blocked_syscalls` on a platform with no syscall filter. The
+/// capability planner records syscall filtering as unsupported on macOS and
+/// Windows, but native macOS does not consult the planner before launch, so
+/// without this check it would start the sandbox with the calls unblocked.
+fn ensure_syscall_filtering_enforced(
+    policy: &Policy,
+    backend: PlatformBackendSelection,
+) -> Result<(), SandboxError> {
+    refuse_unenforced_syscall_filtering(policy, backend_enforces_syscall_filtering(backend))
+}
+
+fn refuse_unenforced_syscall_filtering(
+    policy: &Policy,
+    enforced: bool,
+) -> Result<(), SandboxError> {
+    if !policy.process.blocked_syscalls.is_empty() && !enforced {
+        return Err(SandboxError::Unsupported(format!(
+            "process.blocked_syscalls ({}) is enforced only by the Linux seccomp filter; this platform cannot block syscalls, so the sandbox was not started",
+            policy.process.blocked_syscalls.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Every Linux backend either applies the AXIS seccomp filter or refuses the
+/// field itself, as vxn does; no other platform has a syscall filter.
+fn backend_enforces_syscall_filtering(backend: PlatformBackendSelection) -> bool {
+    let _ = backend;
+    cfg!(target_os = "linux")
+}
+
 /// Platform-specific sandbox implementation trait.
 pub(crate) trait SandboxImpl: Send {
     /// Start the isolated process. Returns the PID.
@@ -1714,6 +1748,55 @@ mod tests {
         assert_eq!(
             backend_enforces_system_service_restriction(backend),
             cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn unenforced_syscall_filtering_is_refused() {
+        let mut policy = test_config().policy;
+
+        // Not requested: any backend may launch.
+        assert!(refuse_unenforced_syscall_filtering(&policy, false).is_ok());
+
+        policy.process.blocked_syscalls = vec!["ptrace".into()];
+        assert!(refuse_unenforced_syscall_filtering(&policy, true).is_ok());
+        let err = refuse_unenforced_syscall_filtering(&policy, false).unwrap_err();
+        assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("process.blocked_syscalls"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("ptrace"), "{err}");
+    }
+
+    #[test]
+    fn only_linux_backends_enforce_syscall_filtering() {
+        let backend = process_backend_for_provider(RuntimeProvider::Auto).unwrap();
+        assert_eq!(
+            backend_enforces_syscall_filtering(backend),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    /// Refused before any backend is built, so the same test covers macOS
+    /// and Windows.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn create_refuses_blocked_syscalls_without_a_syscall_filter() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.policy.process.blocked_syscalls = vec!["ptrace".into()];
+        config.workspace_dir = workspace.path().to_path_buf();
+
+        let backend = process_backend_for_provider(RuntimeProvider::Auto).unwrap();
+        let err = match Sandbox::create_inner_with_backend(config, true, backend.into()) {
+            Ok(_) => panic!("this platform must refuse process.blocked_syscalls"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("process.blocked_syscalls"),
+            "{err}"
         );
     }
 
