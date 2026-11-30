@@ -90,6 +90,9 @@ pub enum MxcTranslationError {
     #[error("network endpoint policies are invalid in {mode} mode")]
     EndpointPoliciesInNonProxyMode { mode: &'static str },
 
+    #[error("MXC cannot represent loopback network mode: only the native Linux backend enforces it")]
+    LoopbackModeUnsupported,
+
     #[error("filesystem policy cannot be represented by MXC: {0}")]
     Filesystem(String),
 
@@ -1541,6 +1544,12 @@ where
             config.proxy_port,
             config.proxy_addr,
         )?,
+        NetworkMode::Loopback => {
+            return Err(SandboxError::Unsupported(
+                "MXC Linux network: loopback mode is enforced only by the native Linux backend"
+                    .into(),
+            ));
+        }
     };
 
     validate_mxc_network_strategy(config, &network)?;
@@ -3357,7 +3366,10 @@ fn ensure_seccomp_support_path_not_denied(
 
 pub(super) fn mxc_seccomp_options_for_policy(policy: &Policy) -> super::seccomp::SeccompOptions {
     let options = match policy.network.mode {
-        NetworkMode::Block => super::seccomp::SeccompOptions::deny_network_socket_domains(),
+        // MXC refuses loopback mode before launch; the narrowest filter stands in.
+        NetworkMode::Block | NetworkMode::Loopback => {
+            super::seccomp::SeccompOptions::deny_network_socket_domains()
+        }
         NetworkMode::Allow | NetworkMode::Proxy => super::seccomp::SeccompOptions::default(),
     };
 
@@ -3546,6 +3558,7 @@ fn translate_network(
         // namespace, which only routes to the AXIS proxy. MXC egress stays
         // open so the sandbox can reach that proxy through it.
         NetworkMode::Proxy => Ok(shared_mxc::MxcNetworkConfig::egress_only()),
+        NetworkMode::Loopback => Err(MxcTranslationError::LoopbackModeUnsupported),
     }
 }
 

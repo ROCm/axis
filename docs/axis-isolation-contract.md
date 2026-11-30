@@ -165,6 +165,30 @@ open. If a backend can only partially block networking, that backend is
 `Unsupported` for block mode unless the policy explicitly selects a weaker
 behavior.
 
+### Loopback Mode
+
+`network.mode: loopback` gives the workload a private loopback and nothing
+else:
+
+- the workload can listen on and connect to its own `127.0.0.1` and `::1`,
+  so a server and its clients can run together inside one sandbox;
+- it has no other interface, so it reaches no outside address and none of the
+  host's loopback services, and nothing outside the sandbox can connect in;
+- socket families other than unix, IPv4 and IPv6 (netlink, packet, vsock and
+  the rest) stay refused;
+- abstract unix sockets are private to the sandbox, because their namespace
+  belongs to the network namespace.
+
+AXIS injects no proxy variables in this mode, and endpoint policies are
+rejected. Only the native Linux backend enforces it: the child enters a new
+unprivileged user namespace that maps only its own user and group, and a new
+network namespace in which it brings up `lo`. The capabilities it holds in
+that user namespace are dropped before exec, and seccomp refuses any further
+namespace change. Every other backend refuses the policy before launch. The
+native backend also refuses it with `run_as_user`, with the bubblewrap
+filesystem fallback, and on a host where unprivileged user namespaces are
+disabled or restricted. See [Loopback Network Mode](loopback-network-mode.md).
+
 ### Strict Proxy Mode
 
 `network.mode: proxy` means strict AXIS proxy isolation:
@@ -306,6 +330,9 @@ These rules decide which backend runs a policy, or reject it before launch:
   strict-proxy policy. If the native backend cannot enforce the policy either,
   the launch fails before user code runs, and the error says that `auto`
   selected the native backend and why.
+- Linux `auto` also selects the native backend for every loopback-mode
+  policy. Any other backend, including an explicit `provider: mxc`, refuses
+  loopback mode before launch.
 - `auto` never moves an allow-mode policy to the native backend because the
   host lacks MXC's private-network dependencies (`slirp4netns`, `unshare`,
   `nsenter`, the `iptables` tools and `/dev/net/tun`): native allow mode would
