@@ -89,6 +89,10 @@ refuses a link whose source is outside the `read_write` paths, and Bubblewrap
 and MXC mount each granted path separately, so a link cannot cross from one
 into another.
 
+`copy_file_range` is allowed; like the allowed `sendfile`, it copies only
+between descriptors the command already opened. Node's `fs.copyFile` tries it
+first and reports `EPERM` as a failed copy instead of falling back.
+
 `setresuid` and `setresgid` are allowed only when each id they name is `-1` or
 the command's own uid or gid (the `run_as_user` account when the policy names
 one), so they cannot change an id. glibc's `posix_spawn` makes these calls for

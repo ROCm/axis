@@ -63,6 +63,7 @@ const SYS_TIMERFD_SETTIME: u32 = 286;
 const SYS_TIMERFD_GETTIME: u32 = 287;
 const SYS_INOTIFY_INIT1: u32 = 294;
 const SYS_EXECVEAT: u32 = 322;
+const SYS_COPY_FILE_RANGE: u32 = 326;
 const SYS_CLONE3: u32 = 435;
 
 const EXECVEAT_FLAGS_ARG: usize = 4;
@@ -233,6 +234,10 @@ const WHITELIST: &[(u32, &str)] = &[
     (316, "renameat2"),
     (318, "getrandom"),
     (322, "execveat"),
+    // Copies between two descriptors the process already opened, as sendfile
+    // does. Node's fs.copyFile tries it first and treats EPERM as a failed
+    // copy, not as a reason to fall back to sendfile.
+    (SYS_COPY_FILE_RANGE, "copy_file_range"),
     (332, "statx"),
     (334, "rseq"),
     (436, "close_range"),
@@ -1174,6 +1179,10 @@ mod tests {
         assert!(nrs.contains(&299), "recvmmsg missing");
         assert!(nrs.contains(&307), "sendmmsg missing");
         assert!(
+            nrs.contains(&SYS_COPY_FILE_RANGE),
+            "copy_file_range missing"
+        );
+        assert!(
             nrs.contains(&SYS_SET_ROBUST_LIST),
             "set_robust_list missing"
         );
@@ -1710,7 +1719,10 @@ mod tests {
         )
         .expect("make exists");
 
-        assert!(status.success(), "make recipe failed under filter: {status}");
+        assert!(
+            status.success(),
+            "make recipe failed under filter: {status}"
+        );
     }
 
     #[test]
@@ -2562,6 +2574,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_copy_file_range_reaches_the_kernel_unless_blocked() {
+        assert_eq!(
+            run_seccomp_probe(
+                &ProcessPolicy::default(),
+                SeccompOptions::default(),
+                probe_copy_file_range,
+            ),
+            PROBE_ALLOWED,
+            "copy_file_range must pass the default whitelist (Node's fs.copyFile)"
+        );
+        let policy = ProcessPolicy {
+            blocked_syscalls: vec!["copy_file_range".into()],
+            ..ProcessPolicy::default()
+        };
+        assert_eq!(
+            run_seccomp_probe(&policy, SeccompOptions::default(), probe_copy_file_range),
+            PROBE_DENIED
+        );
+    }
+
+    #[test]
     fn runtime_inotify_watch_is_denied_by_default() {
         assert_eq!(
             run_seccomp_probe(
@@ -3162,13 +3195,45 @@ mod tests {
         }
     }
 
+    /// `copy_file_range` between two files on one filesystem, as `fs.copyFile` copies.
+    unsafe fn probe_copy_file_range() -> libc::c_long {
+        let mut src_path = *b"/tmp/axis-copy-src-XXXXXX\0";
+        let mut dst_path = *b"/tmp/axis-copy-dst-XXXXXX\0";
+        let src = unsafe { libc::mkstemp(src_path.as_mut_ptr().cast()) };
+        let dst = unsafe { libc::mkstemp(dst_path.as_mut_ptr().cast()) };
+        if src < 0 || dst < 0 {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        unsafe {
+            libc::unlink(src_path.as_ptr().cast());
+            libc::unlink(dst_path.as_ptr().cast());
+        }
+        let data = b"copy";
+        let written = unsafe { libc::pwrite(src, data.as_ptr().cast(), data.len(), 0) };
+        if written != data.len() as isize {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        let mut src_off: libc::loff_t = 0;
+        unsafe {
+            libc::syscall(
+                SYS_COPY_FILE_RANGE as libc::c_long,
+                src,
+                &mut src_off as *mut libc::loff_t,
+                dst,
+                std::ptr::null_mut::<libc::loff_t>(),
+                data.len(),
+                0,
+            )
+        }
+    }
+
     /// `posix_spawn` with `POSIX_SPAWN_RESETIDS`, as GNU make starts a recipe.
     unsafe fn probe_posix_spawn_resetids() -> libc::c_long {
-        let program = b"/bin/sh\0";
+        let program = c"/bin/sh";
         let argv = [
-            b"sh\0".as_ptr() as *mut libc::c_char,
-            b"-c\0".as_ptr() as *mut libc::c_char,
-            b"exit 0\0".as_ptr() as *mut libc::c_char,
+            c"sh".as_ptr() as *mut libc::c_char,
+            c"-c".as_ptr() as *mut libc::c_char,
+            c"exit 0".as_ptr() as *mut libc::c_char,
             std::ptr::null_mut(),
         ];
         let envp = [std::ptr::null_mut::<libc::c_char>()];
@@ -3183,7 +3248,7 @@ mod tests {
         let rc = unsafe {
             libc::posix_spawn(
                 &mut pid,
-                program.as_ptr() as *const libc::c_char,
+                program.as_ptr(),
                 std::ptr::null(),
                 &attr,
                 argv.as_ptr(),
