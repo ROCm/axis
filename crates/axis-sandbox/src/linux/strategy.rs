@@ -390,10 +390,7 @@ fn plan_private_loopback(
     policy: &Policy,
     caps: &CapabilitySnapshot,
 ) -> Result<(NetworkStrategy, ProxyStrategy), StrategyError> {
-    if !caps
-        .landlock_abi
-        .is_some_and(|abi| abi >= MIN_LANDLOCK_CONTRACT_ABI)
-    {
+    if !caps.landlock_abi.is_some_and(|abi| abi >= MIN_LANDLOCK_CONTRACT_ABI) {
         return Err(StrategyError::new(
             "network",
             format!(

@@ -90,7 +90,9 @@ pub enum MxcTranslationError {
     #[error("network endpoint policies are invalid in {mode} mode")]
     EndpointPoliciesInNonProxyMode { mode: &'static str },
 
-    #[error("MXC cannot represent loopback network mode: only the native Linux backend enforces it")]
+    #[error(
+        "MXC cannot represent loopback network mode: only the native Linux backend enforces it"
+    )]
     LoopbackModeUnsupported,
 
     #[error("filesystem policy cannot be represented by MXC: {0}")]

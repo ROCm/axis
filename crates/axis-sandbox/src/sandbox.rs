@@ -1715,9 +1715,7 @@ mod tests {
         assert!(!backend_enforces_loopback_network(backend));
         #[cfg(target_os = "linux")]
         {
-            assert!(backend_enforces_loopback_network(
-                PlatformBackendSelection::LinuxNative
-            ));
+            assert!(backend_enforces_loopback_network(PlatformBackendSelection::LinuxNative));
             for backend in [
                 PlatformBackendSelection::Default,
                 PlatformBackendSelection::LinuxMxc,
