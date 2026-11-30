@@ -1244,6 +1244,7 @@ impl MxcLinuxSandbox {
             crate::sandbox::record_startup_result(&trace, "child_setup.seccomp_launcher", || {
                 prepare_mxc_seccomp_launch(
                     &config.policy,
+                    super::seccomp::SandboxIds::for_identity(resolved_identity.as_ref()),
                     &mut spec,
                     resolve_seccomp_launcher,
                     &launch_command,
@@ -3300,6 +3301,7 @@ fn path_contains_or_equal(parent: &Path, child: &Path) -> bool {
 
 fn prepare_mxc_seccomp_launch<F>(
     policy: &Policy,
+    ids: super::seccomp::SandboxIds,
     spec: &mut MxcExecutionSpec,
     resolve_seccomp_launcher: F,
     command: &str,
@@ -3310,7 +3312,7 @@ where
 {
     let filter = super::seccomp::prepare_seccomp_with_options(
         &policy.process,
-        mxc_seccomp_options_for_policy(policy),
+        mxc_seccomp_options_for_policy(policy).allow_same_id_calls(ids),
     )
     .map_err(SandboxError::IsolationFailed)?;
     let seccomp_launcher = resolve_seccomp_launcher()?;

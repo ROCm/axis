@@ -692,7 +692,8 @@ impl LinuxSandbox {
         }
 
         let seccomp_options = seccomp_options_for_network(&self.plan.network, false)
-            .for_gpu_passthrough(&self.config.policy);
+            .for_gpu_passthrough(&self.config.policy)
+            .allow_same_id_calls(seccomp::SandboxIds::current());
         let prepared_seccomp = match seccomp::prepare_seccomp_with_options(
             &self.config.policy.process,
             seccomp_options,
@@ -1859,7 +1860,8 @@ impl SandboxImpl for LinuxSandbox {
         );
         let notify_connect = attribute_connect || supervise_unix;
         let mut seccomp_options = seccomp_options_for_network(&self.plan.network, notify_connect)
-            .for_gpu_passthrough(&self.config.policy);
+            .for_gpu_passthrough(&self.config.policy)
+            .allow_same_id_calls(seccomp::SandboxIds::for_identity(resolved_identity.as_ref()));
         if supervise_unix {
             seccomp_options = seccomp_options.deny_unix_datagram_sockets();
         }

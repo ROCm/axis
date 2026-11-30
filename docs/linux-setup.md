@@ -89,6 +89,14 @@ refuses a link whose source is outside the `read_write` paths, and Bubblewrap
 and MXC mount each granted path separately, so a link cannot cross from one
 into another.
 
+`setresuid` and `setresgid` are allowed only when each id they name is `-1` or
+the command's own uid or gid (the `run_as_user` account when the policy names
+one), so they cannot change an id. glibc's `posix_spawn` makes these calls for
+`POSIX_SPAWN_RESETIDS`, which GNU make passes for every recipe; without them,
+every recipe fails with `Operation not permitted`. A policy can still block
+either in `process.blocked_syscalls`. `setuid`, `setgid`, `setreuid`,
+`setregid`, `setfsuid` and `setfsgid` stay denied.
+
 A policy that blocks `chdir`, `chmod`, `chown`, `link`, `symlink` or `close` in
 `process.blocked_syscalls` also blocks `fchdir`, `fchmod`, `fchown`, `linkat`,
 `symlinkat` or `close_range` respectively. Each blocked name blocks only itself

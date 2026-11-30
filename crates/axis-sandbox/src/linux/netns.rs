@@ -2542,7 +2542,8 @@ fn apply_helper_launch_isolation(
         super::seccomp::SeccompOptions::default().allow_gpu_runtime_syscalls()
     } else {
         super::seccomp::SeccompOptions::default()
-    };
+    }
+    .allow_same_id_calls(super::seccomp::SandboxIds::current());
     if unix_connect_listener_fd.is_some() {
         seccomp_options = seccomp_options
             .notify_connect()
