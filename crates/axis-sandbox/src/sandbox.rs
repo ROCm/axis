@@ -1057,7 +1057,11 @@ fn ensure_loopback_network_enforced(
 }
 
 fn refuse_unenforced_loopback_network(policy: &Policy, enforced: bool) -> Result<(), SandboxError> {
-    if matches!(policy.network.mode, axis_core::policy::NetworkMode::Loopback) && !enforced {
+    if matches!(
+        policy.network.mode,
+        axis_core::policy::NetworkMode::Loopback
+    ) && !enforced
+    {
         return Err(SandboxError::Unsupported(
             "network.mode loopback is enforced only by the native Linux backend (runtime.provider axis_native or auto); this backend cannot enforce it, so the sandbox was not started"
                 .into(),
@@ -1715,7 +1719,9 @@ mod tests {
         assert!(!backend_enforces_loopback_network(backend));
         #[cfg(target_os = "linux")]
         {
-            assert!(backend_enforces_loopback_network(PlatformBackendSelection::LinuxNative));
+            assert!(backend_enforces_loopback_network(
+                PlatformBackendSelection::LinuxNative
+            ));
             for backend in [
                 PlatformBackendSelection::Default,
                 PlatformBackendSelection::LinuxMxc,

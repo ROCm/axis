@@ -689,7 +689,10 @@ impl LinuxSandbox {
                 "bubblewrap fallback cannot preserve proxy network semantics".into(),
             ));
         }
-        if matches!(self.plan.network, strategy::NetworkStrategy::PrivateLoopback) {
+        if matches!(
+            self.plan.network,
+            strategy::NetworkStrategy::PrivateLoopback
+        ) {
             return Err(SandboxError::IsolationFailed(
                 "bubblewrap fallback cannot preserve loopback network semantics".into(),
             ));
@@ -2111,9 +2114,11 @@ impl SandboxImpl for LinuxSandbox {
             }
         };
         let child_error_write_fd = child_error_pipe.write_fd;
-        let private_loopback =
-            matches!(self.plan.network, strategy::NetworkStrategy::PrivateLoopback)
-                .then(loopback::PrivateLoopback::for_current_ids);
+        let private_loopback = matches!(
+            self.plan.network,
+            strategy::NetworkStrategy::PrivateLoopback
+        )
+        .then(loopback::PrivateLoopback::for_current_ids);
         unsafe {
             cmd.pre_exec(move || {
                 // 1. Kill the sandbox child if its AXIS owner dies before normal cleanup.
@@ -4200,7 +4205,9 @@ with open("loopback-probe", "w") as f:
             let message = e.to_string();
             let _ = sandbox.destroy();
             if message.contains(ChildSetupErrorKind::EnterPrivateLoopback.label()) {
-                return skip(&format!("unprivileged user namespaces unavailable: {message}"));
+                return skip(&format!(
+                    "unprivileged user namespaces unavailable: {message}"
+                ));
             }
             panic!("private loopback sandbox failed to start: {message}");
         }
