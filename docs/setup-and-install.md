@@ -48,7 +48,12 @@ MXC Bubblewrap path run the workload in a private network namespace that MXC
 connects through `slirp4netns`. Those modes additionally need `slirp4netns`,
 `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`,
 `iptables-restore`, and `ip6tables-restore` in `/usr/sbin`, `/usr/bin`,
-`/sbin`, or `/bin`, plus the `/dev/net/tun` device. AXIS rejects such policies
+`/sbin`, or `/bin`, plus the `/dev/net/tun` device. The `.deb` and `.rpm`
+packages pull them in as recommended packages, but `install.sh` does not, so
+on such hosts an administrator installs them once, for example with
+`sudo apt-get install -y slirp4netns iptables` (see
+[Linux Host Packages](#linux-host-packages)); `network.mode: block` works
+without them. AXIS rejects such policies
 before launch when any of them is missing; MXC itself still checks the rest of
 its prerequisites, such as a usable iptables backend and user-namespace
 support, when it starts and fails closed. The workload cannot connect to the
@@ -223,7 +228,7 @@ needs the runtime tools that each selected backend uses.
 | Goal | Required host/runtime dependencies | Privilege model | Verification command |
 | --- | --- | --- | --- |
 | Basic Linux MXC process sandbox | `axis`, `axis-seccomp-launcher`, safe `lxc-exec`, `bwrap`, unprivileged user namespaces, seccomp-BPF | No admin to launch after packages are installed | `axis run -- python3 -c 'print("hello from axis")'` |
-| Linux MXC allow network mode (and strict proxy with an explicit `mxc` provider) | Basic MXC process sandbox dependencies plus `slirp4netns`, `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`, and `/dev/net/tun`. Without them, AXIS refuses allow-mode policies before launch and names what is missing; `runtime.provider: axis_native` runs them on the host network instead | No admin for allow mode once installed; strict proxy also needs the privileged setup in the next row | `axis run --policy <allow-mode policy> -- <command>` |
+| Linux MXC allow network mode and rootless strict proxy | Basic MXC process sandbox dependencies plus `slirp4netns`, `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`, and `/dev/net/tun`. Without them, AXIS refuses allow- and proxy-mode policies before launch and names what is missing, while `network.mode: block` still works; `runtime.provider: axis_native` runs allow-mode policies on the host network instead | An administrator installs these once (the `.deb` and `.rpm` packages recommend them; `install.sh` does not install host packages); no admin to launch after that | `axis run --policy <allow-mode policy> -- <command>` |
 | Linux AXIS-native process sandbox | Linux Landlock ABI v3 or newer, seccomp-BPF; safe system `bwrap` only if using the block-mode fallback | No admin to launch on supported kernels | Set `runtime.provider: axis_native`, then run `axis run --policy <policy> -- <command>` |
 | Resource limits | Writable delegated cgroups v2 subtree with `cpu`, `memory`, and `pids` controllers | No admin to launch once the shell has cgroup delegation | `AXIS_REAL_CGROUP_TESTS=1 cargo test --locked -p axis-sandbox gated_real_cgroup` |
 | Strict Linux proxy policies without binary allowlists | With a bypass audit trail: `ip`, `iptables`, network namespaces, and either native netns privileges or `axis-netns-helper`. Without those, MXC runs strict proxy rootless on its private network (`slirp4netns`, `/dev/net/tun`) and does not record blocked bypass attempts; see [Linux Setup](linux-setup.md#backend-selection-for-proxy-and-allow-mode) | Privileged setup only for the bypass audit trail | `AXIS_RUN_PRIVILEGED_E2E=1 bash e2e/linux/test_netns_helper_launch.sh` in a disposable runner; rootless: `AXIS_RUN_MXC_PROCESS_E2E=1 bash e2e/linux/test_mxc_process_runtime.sh` |

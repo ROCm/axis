@@ -303,10 +303,19 @@ consult the planner (native Linux, vxn).
 These rules decide which backend runs a policy, or reject it before launch:
 
 - Linux `runtime.provider: auto` selects the native backend instead of MXC
-  Bubblewrap for a policy with binary-restricted endpoint rules and for every
-  strict-proxy policy. If the native backend cannot enforce the policy either,
-  the launch fails before user code runs, and the error says that `auto`
-  selected the native backend and why.
+  Bubblewrap for a policy with binary-restricted endpoint rules, for a
+  strict-proxy policy with `network.bypass_audit: hard_requirement`, and for
+  any other strict-proxy policy on a host that can run native strict proxy
+  (root, the ambient netns capabilities, or `axis-netns-helper`). If the
+  native backend cannot enforce the policy either, the launch fails before
+  user code runs, and the error says that `auto` selected the native backend
+  and why.
+- On a host without those privileges, `auto` runs a strict-proxy policy on
+  MXC Bubblewrap without privileges: MXC's private network reaches only the
+  AXIS proxy on host loopback, and the proxy serves only that sandbox's
+  processes. This path plans `audit.bypass_evidence` as `WeakerOnly`. It needs
+  MXC's private-network dependencies, which an administrator installs once;
+  without them the launch is refused before user code runs.
 - `auto` never moves an allow-mode policy to the native backend because the
   host lacks MXC's private-network dependencies (`slirp4netns`, `unshare`,
   `nsenter`, the `iptables` tools and `/dev/net/tun`): native allow mode would
@@ -317,7 +326,10 @@ These rules decide which backend runs a policy, or reject it before launch:
   launch: binary-restricted endpoint rules, because `slirp4netns` relays the
   workload's connections and connect-time attribution cannot name the
   program; allow and strict proxy without its private-network dependencies;
-  and strict proxy behind `axis-netns-helper`, which MXC cannot run behind.
+  and strict proxy with `network.bypass_audit: hard_requirement` unless AXIS
+  has native netns privileges to build the network namespace itself. MXC never
+  runs behind `axis-netns-helper`; on a helper-only host it runs strict proxy
+  rootless.
 - MXC Linux Hyperlight supports only block mode. Allow and strict proxy are
   rejected before launch.
 - MXC Windows Isolation Session supports no network mode. Its configuration is

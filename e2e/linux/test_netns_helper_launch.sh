@@ -1784,9 +1784,10 @@ echo ""
 echo "=== MXC helper bypass proof ==="
 # The helper runs the payload in a new PID namespace without a matching procfs,
 # and MXC v1.0.0 locates its slirp4netns network namespace through
-# /proc/<pid>. An explicit MXC provider therefore runs strict proxy rootless,
-# or is refused where MXC's private network is unavailable, and never launches
-# through the helper.
+# /proc/<pid>. An explicit MXC provider therefore runs strict proxy rootless
+# and never launches through the helper. The privileged CI job provisions no
+# MXC executor, so the launch must take the rootless path, which warns that it
+# records no bypass attempts, and then be refused for the missing executor.
 MXC_REFUSAL_ROOT="${TMP_ROOT}/mxc-helper-refusal"
 mkdir -p "${MXC_REFUSAL_ROOT}/workspace"
 MXC_REFUSAL_POLICY="${MXC_REFUSAL_ROOT}/policy.yaml"
@@ -1806,7 +1807,7 @@ if grep -Fq "command exceeded 30s deadline" "${MXC_REFUSAL_ROOT}/axis.out"; then
     cat "${MXC_REFUSAL_ROOT}/axis.out"
     exit 1
 fi
-if [ "$mxc_refusal_status" -ne 0 ] && [ -e "${MXC_REFUSAL_ROOT}/workspace/ran" ]; then
+if [ -e "${MXC_REFUSAL_ROOT}/workspace/ran" ]; then
     echo "ERROR: refused MXC launch still ran its payload"
     exit 1
 fi
@@ -1815,7 +1816,14 @@ if ! cmp -s "${MXC_REFUSAL_ROOT}/states.before" "${MXC_REFUSAL_ROOT}/states.afte
     cat "${MXC_REFUSAL_ROOT}/axis.out"
     exit 1
 fi
-echo "PASS: MXC strict proxy never launches through the helper (status $mxc_refusal_status)"
+if [ "$mxc_refusal_status" -ne 125 ] ||
+    ! grep -Fq "rootless MXC strict proxy blocks direct bypass attempts" "${MXC_REFUSAL_ROOT}/axis.out" ||
+    ! grep -Fq "MXC Linux executor unavailable" "${MXC_REFUSAL_ROOT}/axis.out"; then
+    echo "ERROR: rootless MXC strict proxy was not refused for its missing executor (status $mxc_refusal_status)"
+    cat "${MXC_REFUSAL_ROOT}/axis.out"
+    exit 1
+fi
+echo "PASS: MXC strict proxy never launches through the helper; the rootless launch was refused only for its missing executor"
 
 # The built-axis proxy proof runs once with the default provider and once with
 # explicit axis_native. Behind the helper, `auto` must select the native

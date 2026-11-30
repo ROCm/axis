@@ -1701,10 +1701,12 @@ fn explain_private_network_refusal(
 }
 
 /// What MXC's private network lacks and how to provide it, for the planner's
-/// refusal. Only allow mode is pointed at `runtime.provider: axis_native`: its
-/// allow mode needs no private network but shares the host network, which is
-/// why AXIS never moves there on its own. Native strict proxy has host
-/// requirements of its own, so no alternative is offered for it.
+/// refusal. Providing it needs an administrator once, and block mode needs no
+/// private network. Only allow mode is pointed at
+/// `runtime.provider: axis_native`: its allow mode needs no private network
+/// but shares the host network, which is why AXIS never moves there on its
+/// own. Native strict proxy has host requirements of its own, so no
+/// alternative is offered for it.
 fn private_network_refusal_detail(
     missing: &[MissingPrivateNetworkDependency],
     allow_mode: bool,
@@ -1724,7 +1726,9 @@ fn private_network_refusal_detail(
     } else {
         ""
     };
-    format!("missing: {what}. To provide it: {remedies}{alternative}")
+    format!(
+        "missing: {what}. An administrator provides it once: {remedies}. network.mode: block runs without it{alternative}"
+    )
 }
 
 fn mxc_linux_runtime_snapshot(
@@ -5318,7 +5322,7 @@ mod tests {
             ));
         }
         let expected = format!(
-            "'{}' (missing: {}. To provide it: {}; or set runtime.provider: axis_native, whose allow mode shares the host network including host loopback)",
+            "'{}' (missing: {}. An administrator provides it once: {}. network.mode: block runs without it; or set runtime.provider: axis_native, whose allow mode shares the host network including host loopback)",
             host_dependency::LINUX_SLIRP4NETNS,
             what.join("; "),
             remedies.join("; ")
@@ -5356,7 +5360,7 @@ mod tests {
         assert_eq!(
             explained,
             format!(
-                "linux.bubblewrap requires missing host dependency 'linux.bubblewrap'; network.allow requires missing host dependency {dependency} (missing: no executable 'slirp4netns' in /usr/bin. To provide it: install 'slirp4netns' as an executable in one of /usr/bin; or set runtime.provider: axis_native, whose allow mode shares the host network including host loopback); resources.cpu requires missing host dependency 'linux.cgroup_v2'"
+                "linux.bubblewrap requires missing host dependency 'linux.bubblewrap'; network.allow requires missing host dependency {dependency} (missing: no executable 'slirp4netns' in /usr/bin. An administrator provides it once: install 'slirp4netns' as an executable in one of /usr/bin. network.mode: block runs without it; or set runtime.provider: axis_native, whose allow mode shares the host network including host loopback); resources.cpu requires missing host dependency 'linux.cgroup_v2'"
             )
         );
         // Without the private-network item there is nothing to explain.

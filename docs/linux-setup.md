@@ -57,7 +57,7 @@ is unavailable for the default provider, AXIS fails before running the command.
 | --- | --- | --- |
 | `network.mode: block` | Denies outbound IP sockets and does not inject proxy environment variables. UNIX domain sockets are not an IP exception: pathname `connect()` to host sockets is Landlock filesystem policy. | Default provider: safe MXC Bubblewrap executor and AXIS seccomp launcher. Native provider: Landlock and seccomp, or a supported block-mode fallback such as bubblewrap when Landlock is unavailable. Native Landlock denies host pathname UNIX connect on ABI 9+ (`RESOLVE_UNIX`). On older ABIs AXIS supervises `connect()` in both compatibility modes so it reaches only sockets beneath read-write grants, denies abstract connects and `AF_UNIX` datagram sockets, and fails the launch if supervision cannot start. |
 | `network.mode: allow` | Permits outbound networking while still applying filesystem, seccomp, identity, timeout, and requested resource policy. The default MXC provider runs the workload in a private network namespace connected through `slirp4netns`, so inbound connections and the host loopback interface stay unreachable. | No endpoint policies may be configured. Requested resource limits still need enforcement support. MXC provider: `slirp4netns`, `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`, and `/dev/net/tun`; without them, AXIS refuses the policy before launch and names what is missing. |
-| `network.mode: proxy` | Starts an AXIS proxy behind a netns boundary that rejects direct egress. With native netns privileges or the optional helper, AXIS builds that boundary itself. Without them, MXC runs the workload in its `slirp4netns` private namespace, whose only egress is the AXIS proxy on host loopback, and the proxy accepts only connections from that sandbox's processes. | Privileged path: `ip`, `iptables`, and either native netns privileges or the optional AXIS netns helper; kernel-log audit evidence additionally needs readable `/dev/kmsg`. Rootless MXC path: no privileges, but `slirp4netns`, `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`, and `/dev/net/tun`; it blocks bypass attempts without recording them. |
+| `network.mode: proxy` | Starts an AXIS proxy behind a netns boundary that rejects direct egress. With native netns privileges or the optional helper, AXIS builds that boundary itself. Without them, MXC runs the workload in its `slirp4netns` private namespace, whose only egress is the AXIS proxy on host loopback, and the proxy accepts only connections from that sandbox's processes. | Privileged path: `ip`, `iptables`, and either native netns privileges or the optional AXIS netns helper; kernel-log audit evidence additionally needs readable `/dev/kmsg`. Rootless MXC path: no privileges at run time, but an administrator has to install `slirp4netns`, `unshare` and `nsenter` (util-linux), `iptables`, `ip6tables`, `iptables-restore`, and `ip6tables-restore` once and provide `/dev/net/tun`; without them AXIS refuses proxy mode before launch, while `network.mode: block` still works. This path blocks bypass attempts without recording them. |
 | Resource limits | `max_processes`, `max_memory_mb`, and `cpu_rate_percent` are enforced through cgroups v2 when available. | Writable cgroups v2. Memory-only rlimit fallback is documented; process-count rlimit fallback requires a dedicated `run_as_user`; CPU quota has no rlimit fallback. |
 | `run_as_user` | Drops to a configured non-root user and prepares writable workspace state for that user. Every capability is dropped before exec. | The target user must already exist, must not be root, and must not share the caller's UID or GID. The caller must be root, or hold `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, `CAP_FOWNER` and `CAP_DAC_OVERRIDE` in its effective set, because AXIS assigns the workspace and tmpdir to the target user. |
 | Bubblewrap fallback | Can provide block-mode fallback when Landlock is unavailable. | A safe root-owned system `bwrap` executable. It is not a proxy-mode fallback unless proxy reachability is also implemented. |
@@ -147,8 +147,16 @@ wherever the host can set it up: with native netns privileges or
 netns privileges and the rootless path otherwise; MXC never runs behind
 `axis-netns-helper`.
 
-Rootless MXC strict proxy needs no privileges. MXC gives the sandbox a private
-network namespace that can reach only the AXIS proxy, which listens on host
+Rootless MXC strict proxy needs no privileges at run time, but it needs MXC's
+private-network dependencies (`slirp4netns`, `unshare`, `nsenter`, the
+`iptables` tools and `/dev/net/tun`), which an administrator installs once,
+as for `bwrap`. The `.deb` and `.rpm` packages pull in `slirp4netns` and
+`iptables` as recommended packages; `install.sh` does not install host
+packages. Without them AXIS refuses a proxy-mode launch before it starts and
+names what is missing, while `network.mode: block` still works.
+
+MXC gives the sandbox a private network namespace that can reach only the
+AXIS proxy, which listens on host
 loopback and accepts a connection only when its client socket belongs to that
 sandbox's process tree. Blocked bypass attempts are not recorded on this path,
 so every such launch prints a warning. `network.bypass_audit: hard_requirement`
