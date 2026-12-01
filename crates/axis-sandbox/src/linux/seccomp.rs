@@ -187,6 +187,11 @@ const WHITELIST: &[(u32, &str)] = &[
     (204, "sched_getaffinity"),
     (217, "getdents64"),
     (218, "set_tid_address"),
+    // The kernel resumes an interrupted futex, nanosleep or poll wait through
+    // restart_syscall after a signal handler returns. Denying it turns a
+    // SIGCHLD during a timed wait into EPERM, and glibc aborts with "The futex
+    // facility returned an unexpected error code".
+    (219, "restart_syscall"),
     (228, "clock_gettime"),
     (229, "clock_getres"),
     (230, "clock_nanosleep"),
@@ -1057,6 +1062,7 @@ mod tests {
         assert!(nrs.contains(&56), "clone missing");
         assert!(nrs.contains(&299), "recvmmsg missing");
         assert!(nrs.contains(&307), "sendmmsg missing");
+        assert!(nrs.contains(&219), "restart_syscall missing");
         assert!(
             nrs.contains(&SYS_SET_ROBUST_LIST),
             "set_robust_list missing"
