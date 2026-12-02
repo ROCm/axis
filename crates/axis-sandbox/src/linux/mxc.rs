@@ -3312,7 +3312,7 @@ where
 {
     let filter = super::seccomp::prepare_seccomp_with_options(
         &policy.process,
-        mxc_seccomp_options_for_policy(policy).allow_same_id_calls(ids),
+        mxc_seccomp_options_for_policy(policy, ids),
     )
     .map_err(SandboxError::IsolationFailed)?;
     let seccomp_launcher = resolve_seccomp_launcher()?;
@@ -3357,11 +3357,16 @@ fn ensure_seccomp_support_path_not_denied(
     Ok(())
 }
 
-pub(super) fn mxc_seccomp_options_for_policy(policy: &Policy) -> super::seccomp::SeccompOptions {
+/// `ids` are the uid and gid the payload runs as.
+pub(super) fn mxc_seccomp_options_for_policy(
+    policy: &Policy,
+    ids: super::seccomp::SandboxIds,
+) -> super::seccomp::SeccompOptions {
     let options = match policy.network.mode {
         NetworkMode::Block => super::seccomp::SeccompOptions::deny_network_socket_domains(),
         NetworkMode::Allow | NetworkMode::Proxy => super::seccomp::SeccompOptions::default(),
-    };
+    }
+    .allow_same_id_calls(ids);
 
     // MXC owns the containment lifecycle outside the payload's process group
     // and PID namespace, so agent CLIs may use process-group setup and
@@ -4257,16 +4262,21 @@ mod tests {
         );
     }
 
+    const PAYLOAD_IDS: crate::linux::seccomp::SandboxIds = crate::linux::seccomp::SandboxIds {
+        uid: 1000,
+        gid: 1001,
+    };
+
     #[test]
     fn mxc_seccomp_allows_agent_process_groups_without_weakening_network_block() {
         let allow_policy = policy(NetworkMode::Allow);
-        let allow_options = mxc_seccomp_options_for_policy(&allow_policy);
+        let allow_options = mxc_seccomp_options_for_policy(&allow_policy, PAYLOAD_IDS);
         assert!(allow_options.allows_process_group_syscalls());
         assert!(allow_options.allows_thread_signal_syscalls());
         assert!(!allow_options.denies_non_unix_socket_domains());
 
         let block_policy = policy(NetworkMode::Block);
-        let block_options = mxc_seccomp_options_for_policy(&block_policy);
+        let block_options = mxc_seccomp_options_for_policy(&block_policy, PAYLOAD_IDS);
         assert!(block_options.allows_process_group_syscalls());
         assert!(block_options.allows_thread_signal_syscalls());
         assert!(block_options.denies_non_unix_socket_domains());
@@ -4275,21 +4285,37 @@ mod tests {
     #[test]
     fn mxc_seccomp_allows_file_watching() {
         for mode in [NetworkMode::Allow, NetworkMode::Block, NetworkMode::Proxy] {
-            assert!(mxc_seccomp_options_for_policy(&policy(mode)).allows_file_watch_syscalls());
+            assert!(
+                mxc_seccomp_options_for_policy(&policy(mode), PAYLOAD_IDS)
+                    .allows_file_watch_syscalls()
+            );
+        }
+    }
+
+    #[test]
+    fn mxc_seccomp_allows_same_id_calls_for_the_payload_ids() {
+        for mode in [NetworkMode::Allow, NetworkMode::Block, NetworkMode::Proxy] {
+            let options = mxc_seccomp_options_for_policy(&policy(mode.clone()), PAYLOAD_IDS);
+            assert!(options.allows_same_id_calls(PAYLOAD_IDS), "{mode:?}");
+            assert!(
+                !options.allows_same_id_calls(crate::linux::seccomp::SandboxIds { uid: 0, gid: 0 })
+            );
         }
     }
 
     #[test]
     fn mxc_seccomp_allows_gpu_runtime_syscalls_only_with_gpu_passthrough() {
         let mut gpu_policy = policy(NetworkMode::Block);
-        assert!(!mxc_seccomp_options_for_policy(&gpu_policy).allows_gpu_runtime_syscalls());
+        assert!(
+            !mxc_seccomp_options_for_policy(&gpu_policy, PAYLOAD_IDS).allows_gpu_runtime_syscalls()
+        );
 
         gpu_policy.amd = Some(AmdPolicy {
             gpu_passthrough: true,
             npu_policy_offload: false,
             apex_memory_policy: None,
         });
-        let gpu_options = mxc_seccomp_options_for_policy(&gpu_policy);
+        let gpu_options = mxc_seccomp_options_for_policy(&gpu_policy, PAYLOAD_IDS);
         assert!(gpu_options.allows_gpu_runtime_syscalls());
         assert!(gpu_options.denies_non_unix_socket_domains());
     }

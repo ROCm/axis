@@ -594,6 +594,11 @@ impl SeccompOptions {
     pub(crate) fn allows_file_watch_syscalls(&self) -> bool {
         self.allow_file_watch_syscalls
     }
+
+    #[cfg(test)]
+    pub(crate) fn allows_same_id_calls(&self, ids: SandboxIds) -> bool {
+        self.same_id_calls == Some(ids)
+    }
 }
 
 /// A set-id syscall allowed only when its first three arguments each are
@@ -1830,9 +1835,10 @@ mod tests {
         use super::super::seccomp_options_for_network;
         use super::super::strategy::NetworkStrategy;
 
-        let native_allow = || seccomp_options_for_network(&NetworkStrategy::AllowHost, false);
+        let native_allow =
+            || seccomp_options_for_network(&NetworkStrategy::AllowHost, false, TEST_IDS);
         let native_block =
-            || seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, false);
+            || seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, false, TEST_IDS);
         let netns_helper = || {
             SeccompOptions::default()
                 .notify_connect()
@@ -1841,6 +1847,7 @@ mod tests {
         let mxc = |policy_yaml: &str| {
             super::super::mxc::mxc_seccomp_options_for_policy(
                 &Policy::from_yaml(policy_yaml).unwrap(),
+                TEST_IDS,
             )
         };
         vec![
@@ -1848,7 +1855,7 @@ mod tests {
             ("native block mode", native_block()),
             (
                 "native connect supervision",
-                seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, true),
+                seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, true, TEST_IDS),
             ),
             (
                 "native GPU passthrough",
