@@ -691,8 +691,9 @@ impl LinuxSandbox {
             }
         }
 
-        let seccomp_options = seccomp_options_for_network(&self.plan.network, false)
-            .for_gpu_passthrough(&self.config.policy);
+        let seccomp_options =
+            seccomp_options_for_network(&self.plan.network, false, seccomp::SandboxIds::current())
+                .for_gpu_passthrough(&self.config.policy);
         let prepared_seccomp = match seccomp::prepare_seccomp_with_options(
             &self.config.policy.process,
             seccomp_options,
@@ -1452,9 +1453,11 @@ fn set_resource_limit(resource: libc::__rlimit_resource_t, value: libc::rlim_t) 
     }
 }
 
+/// `ids` are the uid and gid the payload runs as.
 fn seccomp_options_for_network(
     network: &strategy::NetworkStrategy,
     notify_connect: bool,
+    ids: seccomp::SandboxIds,
 ) -> seccomp::SeccompOptions {
     let options = match network {
         strategy::NetworkStrategy::BlockedBySeccomp
@@ -1464,7 +1467,8 @@ fn seccomp_options_for_network(
         strategy::NetworkStrategy::AllowHost | strategy::NetworkStrategy::Proxy { .. } => {
             seccomp::SeccompOptions::default()
         }
-    };
+    }
+    .allow_same_id_calls(ids);
     if notify_connect {
         options.notify_connect()
     } else {
@@ -1858,8 +1862,12 @@ impl SandboxImpl for LinuxSandbox {
             connect_attribution::UnixConnectPolicy::Beneath(_)
         );
         let notify_connect = attribute_connect || supervise_unix;
-        let mut seccomp_options = seccomp_options_for_network(&self.plan.network, notify_connect)
-            .for_gpu_passthrough(&self.config.policy);
+        let mut seccomp_options = seccomp_options_for_network(
+            &self.plan.network,
+            notify_connect,
+            seccomp::SandboxIds::for_identity(resolved_identity.as_ref()),
+        )
+        .for_gpu_passthrough(&self.config.policy);
         if supervise_unix {
             seccomp_options = seccomp_options.deny_unix_datagram_sockets();
         }
@@ -3437,29 +3445,58 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
+    const PAYLOAD_IDS: seccomp::SandboxIds = seccomp::SandboxIds {
+        uid: 1000,
+        gid: 1001,
+    };
+
+    fn proxy_strategy() -> strategy::NetworkStrategy {
+        strategy::NetworkStrategy::Proxy {
+            setup: strategy::ProxyNetworkSetup::IpNetnsWithCapNetAdmin,
+            firewall: Some(strategy::FirewallTool::Iptables),
+            host_addr: Ipv4Addr::new(10, 200, 0, 1),
+            sandbox_addr: Ipv4Addr::new(10, 200, 0, 2),
+            proxy_port: 3128,
+        }
+    }
+
     #[test]
     fn seccomp_options_follow_network_strategy() {
         assert!(
-            seccomp_options_for_network(&strategy::NetworkStrategy::BlockedBySeccomp, false)
-                .denies_non_unix_socket_domains()
-        );
-        assert!(
-            !seccomp_options_for_network(&strategy::NetworkStrategy::AllowHost, false)
-                .denies_non_unix_socket_domains()
-        );
-        assert!(
-            !seccomp_options_for_network(
-                &strategy::NetworkStrategy::Proxy {
-                    setup: strategy::ProxyNetworkSetup::IpNetnsWithCapNetAdmin,
-                    firewall: Some(strategy::FirewallTool::Iptables),
-                    host_addr: Ipv4Addr::new(10, 200, 0, 1),
-                    sandbox_addr: Ipv4Addr::new(10, 200, 0, 2),
-                    proxy_port: 3128,
-                },
-                false
+            seccomp_options_for_network(
+                &strategy::NetworkStrategy::BlockedBySeccomp,
+                false,
+                PAYLOAD_IDS
             )
             .denies_non_unix_socket_domains()
         );
+        assert!(
+            !seccomp_options_for_network(&strategy::NetworkStrategy::AllowHost, false, PAYLOAD_IDS)
+                .denies_non_unix_socket_domains()
+        );
+        assert!(
+            !seccomp_options_for_network(&proxy_strategy(), false, PAYLOAD_IDS)
+                .denies_non_unix_socket_domains()
+        );
+    }
+
+    #[test]
+    fn native_seccomp_allows_same_id_calls_for_the_payload_ids() {
+        for network in [
+            strategy::NetworkStrategy::AllowHost,
+            strategy::NetworkStrategy::BlockedBySeccomp,
+            strategy::NetworkStrategy::BlockedByBubblewrap,
+            proxy_strategy(),
+        ] {
+            for notify_connect in [false, true] {
+                let options = seccomp_options_for_network(&network, notify_connect, PAYLOAD_IDS);
+                assert!(
+                    options.allows_same_id_calls(PAYLOAD_IDS),
+                    "{network:?} notify_connect={notify_connect}"
+                );
+                assert!(!options.allows_same_id_calls(seccomp::SandboxIds { uid: 0, gid: 0 }));
+            }
+        }
     }
 
     #[test]

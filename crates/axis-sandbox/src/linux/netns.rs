@@ -2505,6 +2505,28 @@ fn helper_unix_connect_supervision(
         .map_err(|e| format!("unix connect supervision: {e}"))
 }
 
+/// The helper builds the filter while still root and drops to `owner` later,
+/// so the payload's ids are `owner`'s, not this process's.
+fn helper_seccomp_options(
+    gpu_runtime_syscalls: bool,
+    supervise_unix: bool,
+    owner: HelperOwner,
+) -> super::seccomp::SeccompOptions {
+    let mut options = if gpu_runtime_syscalls {
+        super::seccomp::SeccompOptions::default().allow_gpu_runtime_syscalls()
+    } else {
+        super::seccomp::SeccompOptions::default()
+    }
+    .allow_same_id_calls(super::seccomp::SandboxIds {
+        uid: owner.uid,
+        gid: owner.gid,
+    });
+    if supervise_unix {
+        options = options.notify_connect().deny_unix_datagram_sockets();
+    }
+    options
+}
+
 fn apply_helper_launch_isolation(
     namespace: &str,
     owner: HelperOwner,
@@ -2538,16 +2560,11 @@ fn apply_helper_launch_isolation(
 
     let prepared_landlock =
         super::landlock::prepare_landlock(&spec.filesystem, &spec.workspace_dir)?;
-    let mut seccomp_options = if spec.gpu_runtime_syscalls {
-        super::seccomp::SeccompOptions::default().allow_gpu_runtime_syscalls()
-    } else {
-        super::seccomp::SeccompOptions::default()
-    };
-    if unix_connect_listener_fd.is_some() {
-        seccomp_options = seccomp_options
-            .notify_connect()
-            .deny_unix_datagram_sockets();
-    }
+    let seccomp_options = helper_seccomp_options(
+        spec.gpu_runtime_syscalls,
+        unix_connect_listener_fd.is_some(),
+        owner,
+    );
     let prepared_seccomp =
         super::seccomp::prepare_seccomp_with_options(&spec.process, seccomp_options)?;
 
@@ -5750,6 +5767,32 @@ mod tests {
                 .unwrap_err()
                 .contains("non-root real UID")
         );
+    }
+
+    #[test]
+    fn helper_seccomp_allows_same_id_calls_for_the_owner_ids() {
+        let owner = HelperOwner {
+            uid: 1000,
+            gid: 1001,
+        };
+        let owner_ids = crate::linux::seccomp::SandboxIds {
+            uid: 1000,
+            gid: 1001,
+        };
+        for gpu in [false, true] {
+            for supervise_unix in [false, true] {
+                let options = helper_seccomp_options(gpu, supervise_unix, owner);
+                assert!(
+                    options.allows_same_id_calls(owner_ids),
+                    "gpu={gpu} supervise_unix={supervise_unix}"
+                );
+                assert!(
+                    !options
+                        .allows_same_id_calls(crate::linux::seccomp::SandboxIds { uid: 0, gid: 0 })
+                );
+                assert_eq!(options.allows_gpu_runtime_syscalls(), gpu);
+            }
+        }
     }
 
     #[test]

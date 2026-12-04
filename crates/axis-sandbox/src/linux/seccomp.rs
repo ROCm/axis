@@ -48,6 +48,8 @@ const SYS_CLONE: u32 = 56;
 const SYS_KILL: u32 = 62;
 const SYS_SETPGID: u32 = 109;
 const SYS_SETSID: u32 = 112;
+const SYS_SETRESUID: u32 = 117;
+const SYS_SETRESGID: u32 = 119;
 const SYS_TKILL: u32 = 200;
 const SYS_SCHED_SETAFFINITY: u32 = 203;
 const SYS_TGKILL: u32 = 234;
@@ -61,6 +63,7 @@ const SYS_TIMERFD_SETTIME: u32 = 286;
 const SYS_TIMERFD_GETTIME: u32 = 287;
 const SYS_INOTIFY_INIT1: u32 = 294;
 const SYS_EXECVEAT: u32 = 322;
+const SYS_COPY_FILE_RANGE: u32 = 326;
 const SYS_CLONE3: u32 = 435;
 
 const EXECVEAT_FLAGS_ARG: usize = 4;
@@ -72,6 +75,9 @@ const DANGEROUS_UNSHARE_FLAGS: u32 = libc::CLONE_NEWNS as u32
     | libc::CLONE_NEWPID as u32
     | libc::CLONE_NEWNET as u32
     | libc::CLONE_NEWCGROUP as u32;
+
+/// `(uid_t)-1` and `(gid_t)-1`: leave this id as it is.
+const ID_UNCHANGED: u32 = u32::MAX;
 
 /// Syscalls that are always allowed in default-deny mode.
 /// These are the minimum set needed for Python, shell, and most userspace
@@ -228,6 +234,10 @@ const WHITELIST: &[(u32, &str)] = &[
     (316, "renameat2"),
     (318, "getrandom"),
     (322, "execveat"),
+    // Copies between two descriptors the process already opened, as sendfile
+    // does. Node's fs.copyFile tries it first and treats EPERM as a failed
+    // copy, not as a reason to fall back to sendfile.
+    (SYS_COPY_FILE_RANGE, "copy_file_range"),
     (332, "statx"),
     (334, "rseq"),
     (436, "close_range"),
@@ -431,6 +441,36 @@ pub(crate) enum SocketDomainPolicy {
     DenyAllExcept(Vec<u32>),
 }
 
+/// The uid and gid the payload runs as.
+///
+/// `setresuid` and `setresgid` are allowed only when every id they name is -1
+/// or this one, so they cannot change an id. glibc's `posix_spawn` calls them
+/// as `seteuid(getuid())` and `setegid(getgid())` for `POSIX_SPAWN_RESETIDS`,
+/// which GNU make passes for every recipe it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SandboxIds {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl SandboxIds {
+    /// The real uid and gid of this process, for a payload that keeps them.
+    pub(crate) fn current() -> Self {
+        Self {
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+        }
+    }
+
+    /// The `run_as_user` identity when there is one, else this process's.
+    pub(crate) fn for_identity(identity: Option<&super::identity::ResolvedIdentity>) -> Self {
+        identity.map_or_else(Self::current, |identity| Self {
+            uid: identity.uid,
+            gid: identity.gid,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeccompOptions {
     socket_domain_policy: SocketDomainPolicy,
@@ -440,6 +480,7 @@ pub(crate) struct SeccompOptions {
     allow_thread_signal_syscalls: bool,
     allow_gpu_runtime_syscalls: bool,
     allow_file_watch_syscalls: bool,
+    same_id_calls: Option<SandboxIds>,
 }
 
 impl Default for SeccompOptions {
@@ -452,6 +493,7 @@ impl Default for SeccompOptions {
             allow_thread_signal_syscalls: false,
             allow_gpu_runtime_syscalls: false,
             allow_file_watch_syscalls: false,
+            same_id_calls: None,
         }
     }
 }
@@ -472,6 +514,7 @@ impl SeccompOptions {
             allow_thread_signal_syscalls: false,
             allow_gpu_runtime_syscalls: false,
             allow_file_watch_syscalls: false,
+            same_id_calls: None,
         }
     }
 
@@ -505,6 +548,12 @@ impl SeccompOptions {
 
     pub(crate) fn allow_file_watch_syscalls(mut self) -> Self {
         self.allow_file_watch_syscalls = true;
+        self
+    }
+
+    /// Allows `setresuid` and `setresgid` that leave every id as `ids` has it.
+    pub(crate) fn allow_same_id_calls(mut self, ids: SandboxIds) -> Self {
+        self.same_id_calls = Some(ids);
         self
     }
 
@@ -545,6 +594,19 @@ impl SeccompOptions {
     pub(crate) fn allows_file_watch_syscalls(&self) -> bool {
         self.allow_file_watch_syscalls
     }
+
+    #[cfg(test)]
+    pub(crate) fn allows_same_id_calls(&self, ids: SandboxIds) -> bool {
+        self.same_id_calls == Some(ids)
+    }
+}
+
+/// A set-id syscall allowed only when its first three arguments each are
+/// [`ID_UNCHANGED`] or `id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SameIdRule {
+    syscall_nr: u32,
+    id: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -555,6 +617,7 @@ struct SeccompFilterSpec {
     deny_unix_datagram_sockets: bool,
     syscall_errno_rules: Vec<SyscallErrnoRule>,
     flag_deny_rules: Vec<FlagDenyRule>,
+    same_id_rules: Vec<SameIdRule>,
 }
 
 impl SeccompFilterSpec {
@@ -619,6 +682,25 @@ impl SeccompFilterSpec {
             });
         }
 
+        let same_id_rules = options
+            .same_id_calls
+            .map(|ids| {
+                [
+                    SameIdRule {
+                        syscall_nr: SYS_SETRESUID,
+                        id: ids.uid,
+                    },
+                    SameIdRule {
+                        syscall_nr: SYS_SETRESGID,
+                        id: ids.gid,
+                    },
+                ]
+            })
+            .into_iter()
+            .flatten()
+            .filter(|rule| !blocked_syscalls.contains(&rule.syscall_nr))
+            .collect();
+
         Ok(Self {
             allowed_syscalls,
             socket_domain_policy: options.socket_domain_policy,
@@ -645,6 +727,7 @@ impl SeccompFilterSpec {
                     reason: "execveat AT_EMPTY_PATH",
                 },
             ],
+            same_id_rules,
         })
     }
 
@@ -679,6 +762,16 @@ impl SeccompFilterSpec {
         for rule in &self.flag_deny_rules {
             if rule.syscall_nr == syscall_nr && ((args[rule.arg_index] as u32) & rule.mask) != 0 {
                 return FilterDecision::Errno(libc::EPERM);
+            }
+        }
+
+        for rule in &self.same_id_rules {
+            if rule.syscall_nr == syscall_nr
+                && args[..3]
+                    .iter()
+                    .all(|arg| [ID_UNCHANGED, rule.id].contains(&(*arg as u32)))
+            {
+                return FilterDecision::Allow;
             }
         }
 
@@ -723,6 +816,9 @@ impl SeccompFilterSpec {
         }
         if self.notify_connect {
             append_syscall_return(&mut insns, SYS_CONNECT, user_notify_return());
+        }
+        for rule in &self.same_id_rules {
+            append_same_id_allow(&mut insns, *rule);
         }
 
         insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
@@ -820,6 +916,34 @@ fn append_flag_deny(insns: &mut Vec<BpfInsn>, rule: FlagDenyRule) {
     ));
     insns.push(bpf_jump(BPF_JMP | BPF_JSET | BPF_K, rule.mask, 0, 1));
     insns.push(errno_return());
+}
+
+/// Allows the rule's syscall when its first three arguments each are
+/// [`ID_UNCHANGED`] or the rule's id; any other call falls through to the
+/// whitelist, which does not list it.
+fn append_same_id_allow(insns: &mut Vec<BpfInsn>, rule: SameIdRule) {
+    const ID_ARGS: usize = 3;
+    const INSNS_PER_ARG: usize = 3;
+    let body_len = ID_ARGS * INSNS_PER_ARG + 1;
+    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
+    insns.push(bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        rule.syscall_nr,
+        0,
+        checked_skip(body_len),
+    ));
+    for arg in 0..ID_ARGS {
+        let to_fall_through = body_len - (arg + 1) * INSNS_PER_ARG;
+        insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(arg)));
+        insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, ID_UNCHANGED, 1, 0));
+        insns.push(bpf_jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            rule.id,
+            0,
+            checked_skip(to_fall_through),
+        ));
+    }
+    insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 }
 
 fn errno_return() -> BpfInsn {
@@ -1008,6 +1132,8 @@ fn syscall_number(name: &str) -> Option<u32> {
                 "kill" => Some(SYS_KILL),
                 "setpgid" => Some(SYS_SETPGID),
                 "setsid" => Some(SYS_SETSID),
+                "setresuid" => Some(SYS_SETRESUID),
+                "setresgid" => Some(SYS_SETRESGID),
                 "tkill" => Some(SYS_TKILL),
                 "tgkill" => Some(SYS_TGKILL),
                 "unshare" => Some(272),
@@ -1057,6 +1183,10 @@ mod tests {
         assert!(nrs.contains(&56), "clone missing");
         assert!(nrs.contains(&299), "recvmmsg missing");
         assert!(nrs.contains(&307), "sendmmsg missing");
+        assert!(
+            nrs.contains(&SYS_COPY_FILE_RANGE),
+            "copy_file_range missing"
+        );
         assert!(
             nrs.contains(&SYS_SET_ROBUST_LIST),
             "set_robust_list missing"
@@ -1440,6 +1570,166 @@ mod tests {
         );
     }
 
+    const TEST_IDS: SandboxIds = SandboxIds {
+        uid: 1000,
+        gid: 1001,
+    };
+    const UNCHANGED: u64 = ID_UNCHANGED as u64;
+
+    fn set_id_args(ids: [u64; 3]) -> [u64; 6] {
+        [ids[0], ids[1], ids[2], 0, 0, 0]
+    }
+
+    fn assert_set_id_decision(
+        spec: &SeccompFilterSpec,
+        syscall_nr: u32,
+        ids: [u64; 3],
+        expected: FilterDecision,
+    ) {
+        let args = set_id_args(ids);
+        assert_eq!(
+            spec.decision_for(AUDIT_ARCH_X86_64, syscall_nr, args),
+            expected,
+            "syscall {syscall_nr} with ids {ids:?}"
+        );
+        assert_eq!(
+            bpf_decision_for(spec, AUDIT_ARCH_X86_64, syscall_nr, args),
+            expected,
+            "generated BPF for syscall {syscall_nr} with ids {ids:?}"
+        );
+    }
+
+    #[test]
+    fn set_id_syscalls_are_denied_without_sandbox_ids() {
+        let spec =
+            SeccompFilterSpec::from_policy(&ProcessPolicy::default(), SeccompOptions::default())
+                .unwrap();
+
+        for nr in [SYS_SETRESUID, SYS_SETRESGID] {
+            assert_set_id_decision(
+                &spec,
+                nr,
+                [UNCHANGED, UNCHANGED, UNCHANGED],
+                FilterDecision::Errno(libc::EPERM),
+            );
+            assert_set_id_decision(
+                &spec,
+                nr,
+                [UNCHANGED, 1000, UNCHANGED],
+                FilterDecision::Errno(libc::EPERM),
+            );
+        }
+    }
+
+    #[test]
+    fn same_id_calls_allow_only_set_id_calls_that_change_no_id() {
+        let spec = SeccompFilterSpec::from_policy(
+            &ProcessPolicy::default(),
+            SeccompOptions::default().allow_same_id_calls(TEST_IDS),
+        )
+        .unwrap();
+
+        for (nr, ids) in [
+            (SYS_SETRESUID, [UNCHANGED, 1000, UNCHANGED]),
+            (SYS_SETRESUID, [UNCHANGED, UNCHANGED, UNCHANGED]),
+            (SYS_SETRESUID, [1000, 1000, 1000]),
+            (SYS_SETRESGID, [UNCHANGED, 1001, UNCHANGED]),
+            (SYS_SETRESGID, [1001, 1001, 1001]),
+        ] {
+            assert_set_id_decision(&spec, nr, ids, FilterDecision::Allow);
+        }
+        for (nr, ids) in [
+            (SYS_SETRESUID, [UNCHANGED, 0, UNCHANGED]),
+            (SYS_SETRESUID, [0, UNCHANGED, UNCHANGED]),
+            (SYS_SETRESUID, [UNCHANGED, UNCHANGED, 0]),
+            (SYS_SETRESUID, [1000, 1000, 1002]),
+            (SYS_SETRESUID, [UNCHANGED, 1001, UNCHANGED]),
+            (SYS_SETRESGID, [UNCHANGED, 0, UNCHANGED]),
+            (SYS_SETRESGID, [0, 1001, 1001]),
+            (SYS_SETRESGID, [UNCHANGED, 1000, UNCHANGED]),
+        ] {
+            assert_set_id_decision(&spec, nr, ids, FilterDecision::Errno(libc::EPERM));
+        }
+        for nr in [105, 106, 113, 114, 122, 123] {
+            assert_set_id_decision(
+                &spec,
+                nr,
+                [1000, 1000, 1000],
+                FilterDecision::Errno(libc::EPERM),
+            );
+        }
+    }
+
+    #[test]
+    fn policy_blocked_set_id_syscall_overrides_same_id_calls() {
+        let policy = ProcessPolicy {
+            blocked_syscalls: vec!["setresuid".into()],
+            ..ProcessPolicy::default()
+        };
+        let spec = SeccompFilterSpec::from_policy(
+            &policy,
+            SeccompOptions::default().allow_same_id_calls(TEST_IDS),
+        )
+        .unwrap();
+
+        assert_set_id_decision(
+            &spec,
+            SYS_SETRESUID,
+            [UNCHANGED, 1000, UNCHANGED],
+            FilterDecision::Errno(libc::EPERM),
+        );
+        assert_set_id_decision(
+            &spec,
+            SYS_SETRESGID,
+            [UNCHANGED, 1001, UNCHANGED],
+            FilterDecision::Allow,
+        );
+    }
+
+    #[test]
+    fn runtime_posix_spawn_resetids_needs_same_id_calls() {
+        assert_eq!(
+            run_seccomp_probe(
+                &ProcessPolicy::default(),
+                SeccompOptions::default(),
+                probe_posix_spawn_resetids,
+            ),
+            PROBE_DENIED
+        );
+        assert_eq!(
+            run_seccomp_probe(
+                &ProcessPolicy::default(),
+                SeccompOptions::default().allow_same_id_calls(SandboxIds::current()),
+                probe_posix_spawn_resetids,
+            ),
+            PROBE_ALLOWED
+        );
+    }
+
+    #[test]
+    fn seccomp_launcher_make_runs_a_recipe_when_available() {
+        let Some(make) = find_on_path("make") else {
+            eprintln!("make unavailable (test skipped)");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "all:\n\ttrue\n").unwrap();
+        let dir_arg = dir.path().to_str().unwrap();
+
+        let status = run_with_seccomp_launcher(
+            &make,
+            &["-s", "-C", dir_arg],
+            &ProcessPolicy::default(),
+            SeccompOptions::default().allow_same_id_calls(SandboxIds::current()),
+        )
+        .expect("make exists");
+
+        assert!(
+            status.success(),
+            "make recipe failed under filter: {status}"
+        );
+    }
+
     #[test]
     fn decision_denies_process_group_escape_syscalls() {
         let spec =
@@ -1545,9 +1835,10 @@ mod tests {
         use super::super::seccomp_options_for_network;
         use super::super::strategy::NetworkStrategy;
 
-        let native_allow = || seccomp_options_for_network(&NetworkStrategy::AllowHost, false);
+        let native_allow =
+            || seccomp_options_for_network(&NetworkStrategy::AllowHost, false, TEST_IDS);
         let native_block =
-            || seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, false);
+            || seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, false, TEST_IDS);
         let netns_helper = || {
             SeccompOptions::default()
                 .notify_connect()
@@ -1556,6 +1847,7 @@ mod tests {
         let mxc = |policy_yaml: &str| {
             super::super::mxc::mxc_seccomp_options_for_policy(
                 &Policy::from_yaml(policy_yaml).unwrap(),
+                TEST_IDS,
             )
         };
         vec![
@@ -1563,7 +1855,7 @@ mod tests {
             ("native block mode", native_block()),
             (
                 "native connect supervision",
-                seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, true),
+                seccomp_options_for_network(&NetworkStrategy::BlockedBySeccomp, true, TEST_IDS),
             ),
             (
                 "native GPU passthrough",
@@ -2289,6 +2581,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_copy_file_range_reaches_the_kernel_unless_blocked() {
+        assert_eq!(
+            run_seccomp_probe(
+                &ProcessPolicy::default(),
+                SeccompOptions::default(),
+                probe_copy_file_range,
+            ),
+            PROBE_ALLOWED,
+            "copy_file_range must pass the default whitelist (Node's fs.copyFile)"
+        );
+        let policy = ProcessPolicy {
+            blocked_syscalls: vec!["copy_file_range".into()],
+            ..ProcessPolicy::default()
+        };
+        assert_eq!(
+            run_seccomp_probe(&policy, SeccompOptions::default(), probe_copy_file_range),
+            PROBE_DENIED
+        );
+    }
+
+    #[test]
     fn runtime_inotify_watch_is_denied_by_default() {
         assert_eq!(
             run_seccomp_probe(
@@ -2887,6 +3200,81 @@ mod tests {
                 &mask as *const libc::cpu_set_t,
             )
         }
+    }
+
+    /// `copy_file_range` between two files on one filesystem, as `fs.copyFile` copies.
+    unsafe fn probe_copy_file_range() -> libc::c_long {
+        let mut src_path = *b"/tmp/axis-copy-src-XXXXXX\0";
+        let mut dst_path = *b"/tmp/axis-copy-dst-XXXXXX\0";
+        let src = unsafe { libc::mkstemp(src_path.as_mut_ptr().cast()) };
+        let dst = unsafe { libc::mkstemp(dst_path.as_mut_ptr().cast()) };
+        if src < 0 || dst < 0 {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        unsafe {
+            libc::unlink(src_path.as_ptr().cast());
+            libc::unlink(dst_path.as_ptr().cast());
+        }
+        let data = b"copy";
+        let written = unsafe { libc::pwrite(src, data.as_ptr().cast(), data.len(), 0) };
+        if written != data.len() as isize {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        let mut src_off: libc::loff_t = 0;
+        unsafe {
+            libc::syscall(
+                SYS_COPY_FILE_RANGE as libc::c_long,
+                src,
+                &mut src_off as *mut libc::loff_t,
+                dst,
+                std::ptr::null_mut::<libc::loff_t>(),
+                data.len(),
+                0,
+            )
+        }
+    }
+
+    /// `posix_spawn` with `POSIX_SPAWN_RESETIDS`, as GNU make starts a recipe.
+    unsafe fn probe_posix_spawn_resetids() -> libc::c_long {
+        let program = c"/bin/sh";
+        let argv = [
+            c"sh".as_ptr() as *mut libc::c_char,
+            c"-c".as_ptr() as *mut libc::c_char,
+            c"exit 0".as_ptr() as *mut libc::c_char,
+            std::ptr::null_mut(),
+        ];
+        let envp = [std::ptr::null_mut::<libc::c_char>()];
+        let flags = libc::POSIX_SPAWN_RESETIDS as libc::c_short;
+        let mut attr: libc::posix_spawnattr_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::posix_spawnattr_init(&mut attr) } != 0
+            || unsafe { libc::posix_spawnattr_setflags(&mut attr, flags) } != 0
+        {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        let mut pid = 0;
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                program.as_ptr(),
+                std::ptr::null(),
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        };
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        if rc != 0 {
+            unsafe { *libc::__errno_location() = rc };
+            return -1;
+        }
+        let mut status = 0;
+        if unsafe { libc::waitpid(pid, &mut status, 0) } != pid
+            || !libc::WIFEXITED(status)
+            || libc::WEXITSTATUS(status) != 0
+        {
+            unsafe { libc::_exit(PROBE_UNEXPECTED_ERRNO) }
+        }
+        0
     }
 
     /// The caller owns a fresh pipe, so the kernel permits `fchmod`/`fchown` on it.
