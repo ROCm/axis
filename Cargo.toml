@@ -93,7 +93,7 @@ aho-corasick = "1"
 regex = "1"
 
 # Filesystem watching
-notify = "8.2"
+notify = "9.0"
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
