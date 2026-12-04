@@ -32,6 +32,10 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     labels: [dependencies]
+    # vite-plugin-solid only supports solid-js 1.x.
+    ignore:
+      - dependency-name: solid-js
+        update-types: ["version-update:semver-major"]
     groups:
       gui-dependencies:
         patterns:
