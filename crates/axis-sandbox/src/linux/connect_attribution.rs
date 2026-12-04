@@ -1045,7 +1045,7 @@ fn socket_int_option(fd: i32, level: i32, name: i32) -> io::Result<i32> {
     Ok(value)
 }
 
-fn pidfd_open(pid: u32, flags: u32) -> io::Result<OwnedFd> {
+pub(super) fn pidfd_open(pid: u32, flags: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, flags) };
     if fd < 0 {
         Err(io::Error::last_os_error())
