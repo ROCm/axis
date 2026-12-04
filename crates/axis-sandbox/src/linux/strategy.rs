@@ -58,6 +58,8 @@ pub(crate) enum NetworkStrategy {
     BlockedBySeccomp,
     BlockedByBubblewrap,
     AllowHost,
+    /// The child enters a new user and network namespace with only `lo` up.
+    PrivateLoopback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +385,35 @@ fn plan_network(
 
             plan_strict_proxy_network(policy, sandbox_id, proxy_addr, caps)
         }
+        NetworkMode::Loopback => {
+            reject_endpoint_policies_for_non_proxy(policy, "loopback")?;
+            plan_private_loopback(policy, caps)
+        }
     }
+}
+
+fn plan_private_loopback(
+    policy: &Policy,
+    caps: &CapabilitySnapshot,
+) -> Result<(NetworkStrategy, ProxyStrategy), StrategyError> {
+    if caps
+        .landlock_abi
+        .is_none_or(|abi| abi < MIN_LANDLOCK_CONTRACT_ABI)
+    {
+        return Err(StrategyError::new(
+            "network",
+            format!(
+                "loopback mode requires Landlock ABI >= {MIN_LANDLOCK_CONTRACT_ABI}; the bubblewrap filesystem fallback cannot preserve it"
+            ),
+        ));
+    }
+    if policy.process.run_as_user.is_some() {
+        return Err(StrategyError::new(
+            "network",
+            "loopback mode with run_as_user is not implemented: the private user namespace maps only the current user",
+        ));
+    }
+    Ok((NetworkStrategy::PrivateLoopback, ProxyStrategy::None))
 }
 
 fn plan_strict_proxy_network(
@@ -1137,6 +1167,89 @@ mod tests {
 
         assert_eq!(err.area, "network");
         assert!(err.message.contains("invalid in allow mode"));
+    }
+
+    #[test]
+    fn loopback_mode_plans_a_private_loopback_with_landlock() {
+        let plan = plan(&policy(NetworkMode::Loopback), full_caps(), 0);
+
+        assert_eq!(plan.filesystem, FilesystemStrategy::Landlock { abi: 7 });
+        assert_eq!(plan.network, NetworkStrategy::PrivateLoopback);
+        assert_eq!(plan.proxy, ProxyStrategy::None);
+    }
+
+    #[test]
+    fn loopback_mode_refuses_the_bubblewrap_filesystem_fallback() {
+        for abi in [None, Some(2)] {
+            let mut caps = full_caps();
+            caps.landlock_abi = abi;
+            caps.bubblewrap = true;
+
+            let err = plan_with_probe(
+                &policy(NetworkMode::Loopback),
+                SandboxId::new(),
+                tempfile::tempdir().unwrap().path(),
+                0,
+                None,
+                &FakeProbe { snapshot: caps },
+            )
+            .unwrap_err();
+
+            assert_eq!(err.area, "network", "landlock abi {abi:?}");
+            assert!(err.message.contains("requires Landlock ABI >= 3"));
+        }
+    }
+
+    #[test]
+    fn loopback_mode_refuses_run_as_user() {
+        let mut policy = policy(NetworkMode::Loopback);
+        policy.process.run_as_user = Some("sandbox-user".into());
+
+        let err = plan_with_probe(
+            &policy,
+            SandboxId::new(),
+            tempfile::tempdir().unwrap().path(),
+            0,
+            None,
+            &FakeProbe {
+                snapshot: full_caps(),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.area, "network");
+        assert!(err.message.contains("loopback mode with run_as_user"));
+    }
+
+    #[test]
+    fn loopback_mode_rejects_endpoint_policies() {
+        let mut policy = policy(NetworkMode::Loopback);
+        policy.network.policies.push(EndpointPolicy {
+            name: "github".into(),
+            endpoints: vec![Endpoint {
+                host: "github.com".into(),
+                port: 443,
+                access: Default::default(),
+                protocol: None,
+                rules: Vec::new(),
+            }],
+            binaries: Vec::new(),
+        });
+
+        let err = plan_with_probe(
+            &policy,
+            SandboxId::new(),
+            tempfile::tempdir().unwrap().path(),
+            0,
+            None,
+            &FakeProbe {
+                snapshot: full_caps(),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.area, "network");
+        assert!(err.message.contains("invalid in loopback mode"));
     }
 
     #[test]

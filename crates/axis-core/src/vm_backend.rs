@@ -343,16 +343,19 @@ pub fn build_vm_backend_execution_spec(
         required_features: launch.required_features,
         destroy_on_exit: launch.destroy_on_exit,
         filesystem: vm_filesystem_spec(policy),
-        network: vm_network_spec(policy),
+        network: vm_network_spec(policy)?,
         suitability: plan.descriptor.suitability,
     })
 }
 
-fn vm_network_mode(policy: &Policy) -> VmBackendNetworkMode {
+fn vm_network_mode(policy: &Policy) -> Result<VmBackendNetworkMode, VmBackendSpecError> {
     match policy.network.mode {
-        NetworkMode::Allow => VmBackendNetworkMode::Allow,
-        NetworkMode::Block => VmBackendNetworkMode::Block,
-        NetworkMode::Proxy => VmBackendNetworkMode::StrictProxy,
+        NetworkMode::Allow => Ok(VmBackendNetworkMode::Allow),
+        NetworkMode::Block => Ok(VmBackendNetworkMode::Block),
+        NetworkMode::Proxy => Ok(VmBackendNetworkMode::StrictProxy),
+        NetworkMode::Loopback => Err(VmBackendSpecError::RejectedBeforeConfig(
+            crate::policy::LOOPBACK_HAS_NO_BACKEND_CONFIG.into(),
+        )),
     }
 }
 
@@ -364,9 +367,9 @@ fn vm_filesystem_spec(policy: &Policy) -> VmBackendFilesystemSpec {
     }
 }
 
-fn vm_network_spec(policy: &Policy) -> VmBackendNetworkSpec {
-    VmBackendNetworkSpec {
-        mode: vm_network_mode(policy),
+fn vm_network_spec(policy: &Policy) -> Result<VmBackendNetworkSpec, VmBackendSpecError> {
+    Ok(VmBackendNetworkSpec {
+        mode: vm_network_mode(policy)?,
         endpoint_policy_names: policy
             .network
             .policies
@@ -378,7 +381,7 @@ fn vm_network_spec(policy: &Policy) -> VmBackendNetworkSpec {
             .policies
             .iter()
             .any(|policy| !policy.binaries.is_empty()),
-    }
+    })
 }
 
 fn plan_vm_launch_options(
@@ -745,6 +748,20 @@ mod tests {
 
         assert!(matches!(err, VmBackendSpecError::RejectedBeforeConfig(_)));
         assert!(err.to_string().contains("audit.bypass_evidence"));
+    }
+
+    #[test]
+    fn vm_execution_spec_refuses_loopback_network() {
+        let err = build_vm_backend_execution_spec(
+            &policy(NetworkMode::Loopback),
+            BackendCapabilityMapId::MxcLinuxMicrovm,
+            microvm_launch(),
+            &linux_microvm_runtime(),
+            &PlannerOptions::new(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("loopback"), "{err}");
     }
 
     #[test]

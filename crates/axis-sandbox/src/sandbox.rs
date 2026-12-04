@@ -259,6 +259,9 @@ impl Sandbox {
         record_startup_result(&trace, "front_door.system_service_restriction", || {
             ensure_system_service_restriction_enforced(&config.policy, backend)
         })?;
+        record_startup_result(&trace, "front_door.loopback_network", || {
+            ensure_loopback_network_enforced(&config.policy, backend)
+        })?;
 
         let agent_symlinks =
             record_startup_result(&trace, "support_files.agent_workspace", || {
@@ -915,6 +918,9 @@ pub(crate) const AUTO_NATIVE_FOR_STRICT_PROXY: &str =
 #[cfg(target_os = "linux")]
 const AUTO_NATIVE_FOR_BYPASS_AUDIT: &str =
     "the policy requires a bypass audit trail, which rootless MXC strict proxy does not record";
+#[cfg(target_os = "linux")]
+const AUTO_NATIVE_FOR_LOOPBACK: &str =
+    "the policy uses loopback mode, which only the native Linux backend enforces";
 
 /// Why `runtime.provider: auto` must use the native Linux backend instead of
 /// MXC for `policy`, or `None` when MXC is the right choice.
@@ -949,6 +955,8 @@ fn linux_auto_native_reason(
             Some(AUTO_NATIVE_FOR_BYPASS_AUDIT)
         }
         NetworkMode::Proxy => native_strict_proxy().then_some(AUTO_NATIVE_FOR_STRICT_PROXY),
+        // Only the native backend gives the workload a private loopback.
+        NetworkMode::Loopback => Some(AUTO_NATIVE_FOR_LOOPBACK),
         // Allow mode stays on MXC even on a host without its private-network
         // dependencies: native allow mode shares the host network, including
         // host loopback, so moving there would quietly widen what the
@@ -1051,6 +1059,42 @@ fn refuse_unenforced_system_service_restriction(
         ));
     }
     Ok(())
+}
+
+/// Refuse `network.mode: loopback` on every backend but native Linux, which
+/// alone gives the workload a private network namespace with only `lo`. Each
+/// other backend would otherwise treat the mode as block or allow.
+fn ensure_loopback_network_enforced(
+    policy: &Policy,
+    backend: PlatformBackendSelection,
+) -> Result<(), SandboxError> {
+    refuse_unenforced_loopback_network(policy, backend_enforces_loopback_network(backend))
+}
+
+fn refuse_unenforced_loopback_network(policy: &Policy, enforced: bool) -> Result<(), SandboxError> {
+    if matches!(
+        policy.network.mode,
+        axis_core::policy::NetworkMode::Loopback
+    ) && !enforced
+    {
+        return Err(SandboxError::Unsupported(
+            "network.mode loopback is enforced only by the native Linux backend (runtime.provider axis_native or auto); this backend cannot enforce it, so the sandbox was not started"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn backend_enforces_loopback_network(backend: PlatformBackendSelection) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        backend == PlatformBackendSelection::LinuxNative
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = backend;
+        false
+    }
 }
 
 /// Only the native macOS Seatbelt profile restricts Mach and sysctl access.
@@ -1741,6 +1785,91 @@ mod tests {
                 "{backend:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn unenforced_loopback_network_is_refused() {
+        let mut policy = test_config().policy;
+
+        for mode in [NetworkMode::Block, NetworkMode::Allow, NetworkMode::Proxy] {
+            policy.network.mode = mode;
+            assert!(refuse_unenforced_loopback_network(&policy, false).is_ok());
+        }
+
+        policy.network.mode = NetworkMode::Loopback;
+        assert!(refuse_unenforced_loopback_network(&policy, true).is_ok());
+        let err = refuse_unenforced_loopback_network(&policy, false).unwrap_err();
+        assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("network.mode loopback"), "{err}");
+    }
+
+    #[test]
+    fn only_the_native_linux_backend_enforces_loopback_network() {
+        // The platform default (MXC on Linux) does not.
+        let backend = process_backend_for_provider(RuntimeProvider::Auto).unwrap();
+        assert!(!backend_enforces_loopback_network(backend));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(backend_enforces_loopback_network(
+                PlatformBackendSelection::LinuxNative
+            ));
+            for backend in [
+                PlatformBackendSelection::Default,
+                PlatformBackendSelection::LinuxMxc,
+                PlatformBackendSelection::LinuxVxn,
+            ] {
+                assert!(!backend_enforces_loopback_network(backend), "{backend:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_refuses_loopback_network_on_non_native_linux_backends() {
+        for backend in [
+            PlatformBackendSelection::LinuxMxc,
+            PlatformBackendSelection::LinuxVxn,
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut config = test_config();
+            config.policy.network.mode = NetworkMode::Loopback;
+            config.workspace_dir = workspace.path().to_path_buf();
+            disable_resource_limits(&mut config);
+
+            let err = match Sandbox::create_inner_with_backend(config, true, backend.into()) {
+                Ok(_) => panic!("{backend:?} must refuse network.mode loopback"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("network.mode loopback"),
+                "{backend:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_provider_selects_native_backend_for_loopback_network() {
+        let mut policy = test_config().policy;
+        policy.network.mode = NetworkMode::Loopback;
+        policy.runtime.provider = RuntimeProvider::Auto;
+        for native_strict_proxy in [true, false] {
+            assert_eq!(
+                platform_backend_for_policy_with(&policy, &|| native_strict_proxy).unwrap(),
+                BackendChoice {
+                    backend: PlatformBackendSelection::LinuxNative,
+                    auto_override_reason: Some(AUTO_NATIVE_FOR_LOOPBACK),
+                }
+            );
+        }
+
+        // An explicit MXC choice stays MXC, and the front door refuses it.
+        policy.runtime.provider = RuntimeProvider::Mxc;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            PlatformBackendSelection::LinuxMxc.into()
+        );
     }
 
     #[cfg(target_os = "linux")]
