@@ -17,7 +17,11 @@ env:
   SOURCE_DATE_EPOCH: "315532800"
   RUST_TOOLCHAIN: 1.95.0
   MXC_REPOSITORY: https://github.com/microsoft/mxc
-  MXC_REF: 1736b48398c3fe4d1315b2311c0951cc893eb3ae
+  # Linux lxc-exec: MXC v1.0.0.
+  MXC_REF: 7bf210247986cb73b1b314df60c2f1109c479c0b
+  # Windows wxc-exec: MXC v1.0.1, unpatched. MXC 1.x BaseContainer has no
+  # least-privilege (LPAC) option: https://github.com/microsoft/mxc/issues/1496
+  MXC_WINDOWS_REF: fda29ac63bc306b7f97f3b86b4b63d44f7f40cf2
   SYFT_VERSION: 1.46.0
   SYFT_LINUX_AMD64_SHA256: d654f678b709eb53c393d38519d5ed7d2e57205529404018614cfefa0fb2b5ca
 
@@ -198,9 +202,7 @@ jobs:
         run: |
           $mxcDir = Join-Path $env:RUNNER_TEMP "mxc"
           git clone --filter=blob:none $env:MXC_REPOSITORY $mxcDir
-          git -C $mxcDir checkout $env:MXC_REF
-          Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "third_party\mxc\patches\*.patch") |
-            Sort-Object Name | ForEach-Object { git -C $mxcDir apply --whitespace=error $_.FullName }
+          git -C $mxcDir checkout $env:MXC_WINDOWS_REF
           Push-Location (Join-Path $mxcDir "src")
           cargo build --release -p wxc --no-default-features --locked --target ${{ matrix.target }}
           Pop-Location
@@ -229,45 +231,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-        run: |
-          package_dir="dist/axis-$PLATFORM"
-          target_dir="target/$TARGET/release"
-          mkdir -p "$package_dir"
-          cp "$target_dir/axis" "$package_dir/"
-          cp "$target_dir/axisd" "$package_dir/"
-          if [ "$PLATFORM" = "linux-x86_64" ]; then
-            cp "$target_dir/lxc-exec" "$package_dir/"
-            cp "$target_dir/axis-seccomp-launcher" "$package_dir/"
-            cp "$target_dir/axis-netns-helper" "$package_dir/"
-          fi
-          cp policies/*.yaml "$package_dir/"
-          cp LICENSE "$package_dir/"
-          cp "packaging/reproducibility/core-${PLATFORM%%-*}.json" "$package_dir/REPRODUCIBILITY.json"
-          if [ "$PLATFORM" = "linux-x86_64" ]; then
-            cp packaging/runtime/core-linux.json "$package_dir/RUNTIME_DEPENDENCIES.json"
-          fi
-          cd dist
-          archive_root="axis-$PLATFORM"
-          find "$archive_root" -exec touch -t 198001010000 {} +
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            tar --sort=name --mtime='UTC 1980-01-01' --owner=0 --group=0 --numeric-owner \
-              -cf - "$archive_root" | gzip -n > "$archive_root.tar.gz"
-          else
-            COPYFILE_DISABLE=1 find "$archive_root" -print | LC_ALL=C sort | \
-              tar -T - --no-recursion --uid 0 --gid 0 --uname root --gname root \
-              -cf - | gzip -n > "$archive_root.tar.gz"
-          fi
-          cp "$archive_root.tar.gz" "$archive_root.first.tar.gz"
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            tar --sort=name --mtime='UTC 1980-01-01' --owner=0 --group=0 --numeric-owner \
-              -cf - "$archive_root" | gzip -n > "$archive_root.tar.gz"
-          else
-            COPYFILE_DISABLE=1 find "$archive_root" -print | LC_ALL=C sort | \
-              tar -T - --no-recursion --uid 0 --gid 0 --uname root --gname root \
-                -cf - | gzip -n > "$archive_root.tar.gz"
-          fi
-          cmp "$archive_root.first.tar.gz" "$archive_root.tar.gz"
-          rm "$archive_root.first.tar.gz"
+        run: scripts/package_unix_archive.sh "$PLATFORM" "target/$TARGET/release"
 
       - name: Verify Unix nightly archive
         if: runner.os != 'Windows'
@@ -289,44 +253,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-        run: |
-          $platform = "$env:PLATFORM"
-          $target = "$env:TARGET"
-          $packageDir = Join-Path "dist" "axis-$platform"
-          $targetDir = Join-Path (Join-Path "target" "$target") "release"
-          New-Item -ItemType Directory -Path "$packageDir" -Force
-          Copy-Item -LiteralPath (Join-Path "$targetDir" "axis.exe") -Destination "$packageDir"
-          Copy-Item -LiteralPath (Join-Path "$targetDir" "axisd.exe") -Destination "$packageDir"
-          Copy-Item -LiteralPath (Join-Path "$targetDir" "wxc-exec.exe") -Destination "$packageDir"
-          Copy-Item -LiteralPath (Join-Path "$targetDir" "axis-wfp-broker.exe") -Destination "$packageDir"
-          Copy-Item -LiteralPath (Join-Path "$targetDir" "axis-ssh-proxy.exe") -Destination "$packageDir"
-          Copy-Item -LiteralPath "scripts/install_windows_wfp_broker.ps1" -Destination "$packageDir"
-          Copy-Item -Path "policies\*.yaml" -Destination "$packageDir"
-          Copy-Item -LiteralPath "LICENSE" -Destination "$packageDir"
-          Copy-Item -LiteralPath "install.ps1" -Destination "$packageDir"
-          Copy-Item -LiteralPath "packaging/reproducibility/core-windows.json" -Destination (Join-Path "$packageDir" "REPRODUCIBILITY.json")
-          Add-Type -AssemblyName System.IO.Compression
-          $source = (Resolve-Path -LiteralPath "$packageDir").Path
-          $archive = Join-Path (Split-Path "$source" -Parent) "axis-$platform.zip"
-          $root = Split-Path $source -Parent
-          $zip = [System.IO.Compression.ZipFile]::Open(
-            $archive,
-            [System.IO.Compression.ZipArchiveMode]::Create
-          )
-          try {
-            Get-ChildItem -LiteralPath $source -File -Recurse | Sort-Object FullName | ForEach-Object {
-              $relative = [System.IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
-              $entry = $zip.CreateEntry($relative, [System.IO.Compression.CompressionLevel]::Optimal)
-              $entry.LastWriteTime = [System.DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-              $input = [System.IO.File]::OpenRead($_.FullName)
-              $output = $entry.Open()
-              try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
-            }
-          } finally {
-            $zip.Dispose()
-          }
+        run: .\scripts\package_windows_archive.ps1 "target/$env:TARGET/release"
 
       - name: Verify Windows nightly archive
         if: runner.os == 'Windows'
@@ -340,9 +268,7 @@ jobs:
           --require axis.exe
           --require axisd.exe
           --require wxc-exec.exe
-          --require axis-wfp-broker.exe
           --require axis-ssh-proxy.exe
-          --require install_windows_wfp_broker.ps1
           --require REPRODUCIBILITY.json
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

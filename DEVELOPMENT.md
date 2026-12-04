@@ -75,6 +75,9 @@ Follow the [Conventional Commits](https://www.conventionalcommits.org/) format:
 
 Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`
 
+A scope that names an area also sets the PR's area label (see
+[Labels](#labels)).
+
 Examples from the history:
 
 ```
@@ -161,23 +164,94 @@ design review. Existing examples:
 - Rust code is formatted with `rustfmt` and must pass `clippy` with warnings
   denied.
 - Use the Rust toolchain declared in `rust-toolchain.toml`.
-- Changes fail closed: if a backend cannot enforce a requested control, the
-  launch fails or the planner reports WeakerOnly or Unsupported. A weaker
-  behavior must never be reported as exact enforcement.
+- Changes fail closed: if a backend cannot enforce a requested control
+  exactly, the launch fails before user code runs, unless the policy accepts
+  the weaker behavior (`network.bypass_audit: best_effort`, the default, does
+  so for the bypass audit trail). Accepted weaker behavior is reported as
+  weaker, and a weaker behavior must never be reported as exact enforcement.
 - Tests cover the intended behavior, edge cases, error paths, and the security
   boundary (the denied case is denied, not only the allowed case allowed).
 
 ### Local Checks
 
+These are the main PR CI checks, runnable on a Linux host. They are not the
+complete list: the workflows in `.github/workflows/` are, and they also run
+steps that need macOS, Windows, or a prepared runner. Run the first block
+for every change, and the rest for the areas you changed. Run each command
+from the repository root unless it says otherwise:
+
 ```bash
 cargo fmt --all -- --check
+cargo fmt --manifest-path gui/linux/Cargo.toml -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash scripts/test_security_tier0.sh
 ```
 
-For GUI changes, also run `npm ci`, `npm run typecheck`, `npm run build`, and
-`npm audit` from `gui/shared`.
+- GUI: from `gui/shared`, run `npm ci`, `npm test`, `npm run typecheck`,
+  `npm run build`, and `npm run audit:deps`. The last one runs `npm audit` and
+  fails on any high or critical advisory not listed in
+  `gui/shared/audit-exceptions.json`. An exception records the latest
+  vulnerable release of its package and stops applying as soon as npm
+  publishes a different one.
+- Dependencies (any `Cargo.toml`, either `Cargo.lock`, or `deny.toml`): run
+  `cargo audit` and `cargo deny --locked check advisories licenses sources`,
+  and the same two against the GUI lockfile:
+  `cargo audit --file gui/linux/Cargo.lock` and
+  `cargo deny --manifest-path gui/linux/Cargo.toml --config deny.toml --locked check advisories licenses sources`.
+  Use the `cargo-audit` and `cargo-deny` versions that `security.yml`
+  installs; other versions can report different results.
+- `scripts/`, `.github/workflows/`, the installers, packaging metadata,
+  `rust-toolchain.toml`, `README.md`, `docs/setup-and-install.md`,
+  `docs/linux-setup.md`, or `docs/install-and-runtime-dependencies.md`: run
+  `python3 -m unittest discover -s scripts -p 'test_*.py'`,
+  `python3 scripts/verify_workflow_structure.py .`, and
+  `bash scripts/check_linux_mxc_packaging.sh`. The packaging script also
+  asserts literal strings in `.github/workflows/ci.yml`,
+  `crates/axis-sandbox/src/linux/mxc.rs`, `crates/axis-daemon/Cargo.toml`, and
+  `e2e/linux/test_netns_helper_launch.sh`, so run it when you change one of
+  those too. These three commands need PyYAML. On Linux, many of the unit
+  tests also need a trusted `bwrap` (`trusted_bwrap_path` in
+  `scripts/bounded_subprocess.py` defines it) and unprivileged user namespaces
+  (see the AppArmor note in [README.md](README.md)); they fail without them.
+- Policies, the launch path, or a Linux backend: after
+  `cargo build --locked --release`, run
+  `target/release/axis policy validate <policy.yaml>` for each changed policy
+  (CI does not validate every file in `policies/`), then
+  `bash e2e/linux/test_sandbox.sh`, `bash e2e/linux/test_e2e_daemon.sh`, and
+
+  ```bash
+  AXIS_AGENT_TEST_RUNTIME_PROVIDER=axis_native \
+    AXIS_AGENT_TEST_DISABLE_RESOURCE_LIMITS=1 \
+    AXIS_AGENT_TEST_NETWORK_MODE=block \
+    AXIS_BIN=./target/release/axis \
+    bash e2e/agents/test_agents.sh --platform linux
+  ```
+
+  The `test_sandbox.sh` cases that run on MXC fail without an `lxc-exec`:
+  build one and copy it next to `target/release/axis`, as the
+  `Build MXC Linux executor` step in `ci.yml` does. The MXC tests also need
+  `slirp4netns`, `unshare`, `nsenter`, `iptables`, `ip6tables`,
+  `iptables-restore`, `ip6tables-restore`, and the TUN device
+  (`/dev/net/tun`); without them they fail rather than skip. CI also runs
+  three gated tests that skip, and still count as passed, unless their
+  environment variable is set:
+
+  ```bash
+  AXIS_TEST_SECCOMP_NOTIFY_ATTRIBUTION=1 \
+    cargo test --locked -p axis-sandbox gated_seccomp_notify_
+  AXIS_REQUIRE_MXC_RUNTIME_TESTS=1 PATH="$PWD/target/release:$PATH" \
+    cargo test --locked -p axis-daemon \
+    sandbox_mgr::tests::gated_sandbox_cannot_read_daemon_token -- --exact
+  ```
+
+  Report any check you could not run, and read the skip count: a skip is not
+  a pass.
+
+To run AXIS on a real host beyond these checks, for example an agent or a
+terminal program inside the sandbox, or `main` against a pull request in the
+same harness, see [.agents/skills/axis-e2e](.agents/skills/axis-e2e/SKILL.md)
+and its scripts.
 
 ## CI/CD
 
@@ -185,7 +259,8 @@ For GUI changes, also run `npm ci`, `npm run typecheck`, `npm run build`, and
 
 Every PR automatically runs the following checks:
 
-1. **Lint & format** — `cargo fmt --all -- --check` and
+1. **Lint & format** — `cargo fmt --all -- --check`,
+   `cargo fmt --manifest-path gui/linux/Cargo.toml -- --check`, and
    `cargo clippy --locked --all-targets -- -D warnings`.
 2. **Correctness tests** — `cargo test --locked`, the security tier 0/1 tests,
    the Linux, macOS and Windows test jobs, e2e tests, and policy validation.
@@ -201,8 +276,30 @@ PRs that change a
 backend default, the launch path, or the proxy include runtime benchmark
 numbers ([Runtime Performance Benchmarks](docs/runtime-performance-benchmarks.md)).
 
+**Linux MXC proof** ([linux-mxc-proof.yml](.github/workflows/linux-mxc-proof.yml))
+runs on PRs that touch the sandbox, proxy, core, benchmarks, Linux e2e scripts,
+the Rust toolchain or the MXC pin, on pushes to `main` that touch the same
+paths, weekly, and by hand. On a hosted
+Ubuntu runner it lifts the AppArmor user-namespace restriction, builds
+`lxc-exec` at the pinned MXC revision, starts the runner user's systemd manager
+so the proofs run in a delegated cgroup v2 scope (and fails unless AXIS's own
+cgroup probe passes there), and runs
+`AXIS_RUN_MXC_PROCESS_E2E=1 bash e2e/linux/test_mxc_process_runtime.sh` as the
+unprivileged runner user, then the real MXC strict proxy proof alone
+(`AXIS_REAL_MXC_PROXY_TESTS=1 AXIS_MXC_PROXY_PROOF_ONLY=1`) with only the
+network-namespace capabilities it needs. On pull requests and manual
+runs it then runs the runtime benchmarks for the base commit and for the
+change and uploads both (see
+[Runtime Performance Benchmarks](docs/runtime-performance-benchmarks.md#comparing-a-change-with-its-base-commit)).
+It is not a required check: the CI publication gate must depend on every
+`ci.yml` job and the release workflows require every `ci.yml` job to succeed,
+so a job that depends on the hosted runner's kernel and AppArmor settings lives
+in its own workflow. A red run is still a failed proof: explain it in the PR's
+Test Result, and treat a red push or weekly run on `main` like any other
+broken `main` build.
+
 Some tests need privileges, hardware, or kernels that hosted runners do not have
-(privileged Linux tiers, Windows BaseContainer and the WFP broker, newer
+(privileged Linux tiers, Windows BaseContainer and its strict proxy, newer
 Landlock ABIs, GPU, vxn). They skip on such hosts, and **a skipped test is not a
 passing test**. PRs in these areas include a run on a capable host in the Test
 Result ([Security Test Tiers](docs/security-test-tiers.md)).
@@ -213,11 +310,13 @@ Result ([Security Test Tiers](docs/security-test-tiers.md)).
 |---|---|---|
 | Nightly | Daily, on the head of `main` | Build every platform and publish a `nightly-<sha>` prerelease |
 | Security scan | Weekly | Catch new advisories in dependencies and workflows |
-| Dependabot | Weekly, grouped per ecosystem | Dependency and GitHub Actions updates |
+| Dependabot | Weekly, grouped per ecosystem; GitHub Actions daily | Dependency and GitHub Actions updates |
+| PR labels | Every 10 minutes, and on each push to `main` | Keep pull request labels current (see Labels) |
 
 Workflow changes are checked by `scripts/verify_workflow_structure.py`, which
-pins the release and nightly job definitions, including the environment each
-publication job runs in; update it in the same PR.
+pins the release, nightly, GUI release, and PR labels job definitions,
+including the environment each publication job runs in; update it in the same
+PR.
 
 ## Release Process
 
@@ -301,9 +400,57 @@ admin, and a change should be announced to the maintainers.
 
 - Use GitHub Issues for bugs, feature requests, and tasks.
 - Use GitHub Milestones to group issues by release (e.g., v0.4).
-- Labels are optional. The existing ones (`bug`, `enhancement`, `documentation`,
-  `dependencies`, `good first issue`, `help wanted`, …) cover most cases; the
-  PR title's Conventional Commits type already records the change type.
+- Issue labels are optional. Pull requests carry no type label: the PR title's
+  Conventional Commits type already records it.
+
+### Labels
+
+The [PR labels](.github/workflows/pr-labels.yml) workflow owns every label
+under `pr/` and `area/`, so nobody applies them by hand. It sets them from what
+GitHub already records about a pull request: the title, the changed files,
+merge conflicts, the required checks, and the reviews. It runs when a pull
+request from a branch of this repository is opened or updated, on each push to
+`main`, and every 10 minutes. The 10-minute run labels pull requests from forks
+and picks up new reviews and finished checks. A label added by hand under those
+prefixes is removed on the next run, and one removed by hand comes back.
+
+An open pull request has at most one state label, the first that applies:
+
+| Label | Meaning |
+|---|---|
+| `pr/needs-rebase` | Conflicts with the base branch. |
+| `pr/ci-failing` | A required check failed. |
+| `pr/needs-author` | Changes requested, or approved with unresolved review threads. |
+| `pr/needs-review` | Waiting on a code owner review. |
+| `pr/merge-ready` | Approved, required checks pass, no conflicts or unresolved threads. |
+
+Drafts have none, and neither does an approved pull request whose checks are
+still running. Right after a push, GitHub has not yet checked the pull request
+for conflicts: until it has, `pr/merge-ready` is withheld and a
+`pr/needs-rebase` label stays. Only check runs from the app the ruleset names
+count as the required checks. Closed pull requests lose their state label.
+
+A pull request has at most one area label, from the first of these that
+applies: the title's scope, when it names an area (`fix(sandbox): ...` gets
+`area/sandbox`); the `ci` type, which gets `area/release`; the area that has
+more than half of the changed lines. To change the area of a pull request,
+change the scope of its title.
+
+| Label | Title scopes | Main paths |
+|---|---|---|
+| `area/policy` | `policy`, `core`, `opa`, `safety` | `crates/axis-core/`, `crates/axis-safety/`, `data/`, `policies/` |
+| `area/sandbox` | `sandbox`, `landlock`, `mxc`, `pty`, `seccomp`, `vxn` | `crates/axis-sandbox/`, `crates/axis-pty/`, `third_party/mxc/` |
+| `area/network` | `network`, `netns`, `proxy`, `router` | `crates/axis-proxy/`, `crates/axis-router/`, paths that name `netns` or `proxy` |
+| `area/gpu` | `gpu` | Paths that name `gpu` or `hip` |
+| `area/cli-daemon` | `cli`, `daemon`, `gateway` | `crates/axis-cli/`, `crates/axis-daemon/`, `crates/axis-gateway/` |
+| `area/gui` | `gui` | `gui/` |
+| `area/release` | `release`, `ci`, `github`, `install`, `lint`, `packaging` | `.github/`, `scripts/`, `packaging/`, `dist/`, the installers |
+
+Each changed file counts toward one area.
+[scripts/pr_labels.py](scripts/pr_labels.py) has the exact rules, including the
+files in `crates/axis-core/` and `crates/axis-sandbox/` that belong to another
+area; a wrong area for a whole class of pull requests means a rule to fix
+there. Dependabot adds `dependencies` to its own pull requests.
 
 ## Security & Secrets
 

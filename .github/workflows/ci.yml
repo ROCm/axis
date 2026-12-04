@@ -13,7 +13,11 @@ env:
   CARGO_DEB_VERSION: 3.6.4
   CARGO_GENERATE_RPM_VERSION: 0.21.0
   MXC_REPOSITORY: https://github.com/microsoft/mxc
-  MXC_REF: 1736b48398c3fe4d1315b2311c0951cc893eb3ae
+  # Linux lxc-exec: MXC v1.0.0.
+  MXC_REF: 7bf210247986cb73b1b314df60c2f1109c479c0b
+  # Windows wxc-exec: MXC v1.0.1, unpatched. MXC 1.x BaseContainer has no
+  # least-privilege (LPAC) option: https://github.com/microsoft/mxc/issues/1496
+  MXC_WINDOWS_REF: fda29ac63bc306b7f97f3b86b4b63d44f7f40cf2
 
 permissions:
   contents: read
@@ -121,7 +125,7 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
-          sudo apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y bubblewrap python3 rpm
+          sudo apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y bubblewrap iptables python3 rpm slirp4netns
           if ! bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / -- true; then
             userns_restriction="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
             test "$userns_restriction" = "1"
@@ -180,14 +184,7 @@ jobs:
       - name: Assemble and install release archive without privileges
         run: |
           set -euo pipefail
-          mkdir -p dist/axis-linux-x86_64
-          cp target/release/axis target/release/axisd dist/axis-linux-x86_64/
-          cp target/release/lxc-exec target/release/axis-seccomp-launcher \
-            target/release/axis-netns-helper dist/axis-linux-x86_64/
-          cp policies/*.yaml dist/axis-linux-x86_64/
-          cp README.md LICENSE dist/axis-linux-x86_64/
-          tar --sort=name --mtime='UTC 1980-01-01' --owner=0 --group=0 --numeric-owner \
-            -cf - -C dist axis-linux-x86_64 | gzip -n > dist/axis-linux-x86_64.tar.gz
+          scripts/package_unix_archive.sh linux-x86_64 target/release README.md
           (cd dist && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256)
           install_root="$RUNNER_TEMP/axis-install"
           AXIS_INSTALL_ARCHIVE="$PWD/dist/axis-linux-x86_64.tar.gz" \
@@ -251,6 +248,8 @@ jobs:
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
 
       - name: Build and test
+        env:
+          AXIS_REQUIRE_SEATBELT_TESTS: "1"
         run: |
           cargo build --locked --release
           cargo test --locked
@@ -306,7 +305,7 @@ jobs:
               -o Acquire::https::Timeout=20 update
           timeout --kill-after=10s 200s sudo -n timeout --kill-after=10s 180s \
             apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y \
-              bubblewrap iproute2 iptables libcap2-bin python3
+              bubblewrap iproute2 iptables libcap2-bin python3 slirp4netns
           if ! timeout --kill-after=1s 5s bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / -- true; then
             userns_restriction="$(timeout --kill-after=1s 5s sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
             test "$userns_restriction" = "1"
@@ -316,16 +315,6 @@ jobs:
           timeout --kill-after=1s 5s \
             bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / -- true
 
-      - name: Build MXC Linux executor
-        timeout-minutes: 15
-        run: |
-          mkdir -p target/release
-          mxc_dir="$(mktemp -d "$RUNNER_TEMP/mxc-XXXXXX")"
-          git clone --filter=blob:none "$MXC_REPOSITORY" "$mxc_dir"
-          git -C "$mxc_dir" checkout "$MXC_REF"
-          cargo build --release --manifest-path "$mxc_dir/src/Cargo.toml" -p lxc --no-default-features --locked
-          cp "$mxc_dir/src/target/release/lxc-exec" target/release/lxc-exec
-
       - name: Helper launch proof
         env:
           AXIS_RUN_PRIVILEGED_E2E: "1"
@@ -333,35 +322,8 @@ jobs:
           AXIS_REQUIRE_BUILT_AXIS_PROXY_E2E: "1"
           AXIS_REQUIRE_KMSG_AUDIT_E2E: "1"
           AXIS_PROVISION_KMSG_AUDIT_E2E: "1"
-          AXIS_EXPECT_MXC_EXECUTOR: /usr/bin/lxc-exec
-          AXIS_MXC_EXECUTOR_BUILD: ${{ github.workspace }}/target/release/lxc-exec
         run: |
           bash e2e/linux/test_netns_helper_launch.sh --self-test
-          executor=/usr/bin/lxc-exec
-          ci_bounded_sudo() {
-            timeout --kill-after=1s 7s sudo -n \
-              timeout --kill-after=1s 5s "$@"
-          }
-          status=0
-          ci_bounded_sudo test -e "$executor" || status=$?
-          if [ "$status" -eq 0 ]; then
-            echo "refusing to overwrite preexisting CI executor: $executor" >&2
-            exit 1
-          fi
-          if [ "$status" -ne 1 ]; then
-            echo "failed or timed out checking CI executor path: $executor" >&2
-            exit "$status"
-          fi
-          status=0
-          ci_bounded_sudo test -L "$executor" || status=$?
-          if [ "$status" -eq 0 ]; then
-            echo "refusing to overwrite preexisting CI executor symlink: $executor" >&2
-            exit 1
-          fi
-          if [ "$status" -ne 1 ]; then
-            echo "failed or timed out checking CI executor symlink: $executor" >&2
-            exit "$status"
-          fi
           bash e2e/linux/test_netns_helper_launch.sh
 
       - name: Restore helper user namespace restriction
@@ -396,9 +358,7 @@ jobs:
         run: |
           $mxcDir = Join-Path $env:RUNNER_TEMP "mxc"
           git clone --filter=blob:none $env:MXC_REPOSITORY $mxcDir
-          git -C $mxcDir checkout $env:MXC_REF
-          Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "third_party\mxc\patches\*.patch") |
-            Sort-Object Name | ForEach-Object { git -C $mxcDir apply --whitespace=error $_.FullName }
+          git -C $mxcDir checkout $env:MXC_WINDOWS_REF
           Push-Location (Join-Path $mxcDir "src")
           cargo build --release -p wxc --no-default-features --locked
           Pop-Location
@@ -416,32 +376,8 @@ jobs:
       - name: Assemble and install Windows release archive
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.IO.Compression
-          $packageRoot = Join-Path $env:RUNNER_TEMP "axis-windows-x86_64"
-          New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
-          Copy-Item target\release\axis.exe,target\release\axisd.exe $packageRoot
-          Copy-Item policies\*.yaml $packageRoot
-          Copy-Item README.md,LICENSE,install.ps1 $packageRoot
-
-          $archive = Join-Path $env:RUNNER_TEMP "axis-windows-x86_64.zip"
-          $zip = [System.IO.Compression.ZipFile]::Open(
-            $archive,
-            [System.IO.Compression.ZipArchiveMode]::Create
-          )
-          try {
-            Get-ChildItem -LiteralPath $packageRoot -File -Recurse | Sort-Object FullName | ForEach-Object {
-              $relative = "axis-windows-x86_64/" +
-                [System.IO.Path]::GetRelativePath($packageRoot, $_.FullName).Replace('\', '/')
-              $entry = $zip.CreateEntry($relative, [System.IO.Compression.CompressionLevel]::Optimal)
-              $entry.LastWriteTime = [System.DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-              $input = [System.IO.File]::OpenRead($_.FullName)
-              $output = $entry.Open()
-              try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
-            }
-          } finally {
-            $zip.Dispose()
-          }
-
+          .\scripts\package_windows_archive.ps1 target/release README.md
+          $archive = (Resolve-Path -LiteralPath "dist\axis-windows-x86_64.zip").Path
           $archiveName = [System.IO.Path]::GetFileName($archive)
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$archive.sha256" -NoNewline -Value "$hash  $archiveName`n"

@@ -144,6 +144,12 @@ fn ensure_daemon_token_hidden(config: &SandboxConfig) -> Result<(), SandboxError
     }
 }
 
+/// A Unix-only grant (`/usr`) on Windows. The Windows backend skips it, or
+/// refuses it under `hard_requirement`, so it never grants anything there.
+fn is_ignored_unix_path(path: &str) -> bool {
+    cfg!(target_os = "windows") && path.starts_with('/')
+}
+
 /// The first of the workspace and the policy's grants that contains or lies
 /// inside `token_dir`. A grant that cannot be resolved counts as covering.
 #[cfg(not(target_os = "macos"))]
@@ -168,7 +174,7 @@ fn grant_covering(
         .chain(&filesystem.read_write)
         .find(|grant| {
             // {tmpdir} expands to a fresh per-sandbox directory.
-            if grant.contains("{tmpdir}") {
+            if grant.contains("{tmpdir}") || is_ignored_unix_path(grant) {
                 return false;
             }
             let mut grant = grant.replace("{workspace}", &workspace);
@@ -236,8 +242,9 @@ impl Sandbox {
     fn create_inner_with_backend(
         mut config: SandboxConfig,
         manage_agent_workspace: bool,
-        backend: PlatformBackendSelection,
+        choice: BackendChoice,
     ) -> Result<Self, SandboxError> {
+        let backend = choice.backend;
         let trace = config.startup_trace.clone();
         record_startup_result(&trace, "front_door.policy_validation", || {
             config
@@ -247,6 +254,10 @@ impl Sandbox {
         })?;
         record_startup_result(&trace, "front_door.platform_availability", || {
             ensure_platform_backend_available(backend)
+        })?;
+        // Before the workspace is prepared, so a refusal leaves nothing behind.
+        record_startup_result(&trace, "front_door.system_service_restriction", || {
+            ensure_system_service_restriction_enforced(&config.policy, backend)
         })?;
 
         let agent_symlinks =
@@ -258,6 +269,7 @@ impl Sandbox {
         let inner = match ensure_daemon_token_hidden(&config).and_then(|()| {
             record_startup_result(&trace, "backend.prepare", || {
                 create_platform_sandbox_with_backend(&config, backend)
+                    .map_err(|err| choice.explain_backend_failure(err))
             })
         }) {
             Ok(inner) => inner,
@@ -635,6 +647,9 @@ fn reject_unmanaged_home_grants(
     guard: &ManagedHomeGrantGuard<'_>,
 ) -> Result<(), String> {
     for path in paths {
+        if is_ignored_unix_path(path) {
+            continue;
+        }
         let expanded =
             expand_managed_home_guard_path(path, guard.raw_workspace, guard.lexical_home)?;
         if paths_overlap(&expanded, guard.private_setup) {
@@ -811,9 +826,135 @@ pub(crate) enum PlatformBackendSelection {
     WindowsMxc,
 }
 
-fn platform_backend_for_policy(policy: &Policy) -> Result<PlatformBackendSelection, SandboxError> {
+/// The backend chosen for a policy, and why `runtime.provider: auto` moved
+/// off the platform's default backend, if it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackendChoice {
+    backend: PlatformBackendSelection,
+    auto_override_reason: Option<&'static str>,
+}
+
+impl From<PlatformBackendSelection> for BackendChoice {
+    fn from(backend: PlatformBackendSelection) -> Self {
+        Self {
+            backend,
+            auto_override_reason: None,
+        }
+    }
+}
+
+impl BackendChoice {
+    /// Names the automatic selection in a backend setup error, so a host that
+    /// cannot run the substitute backend either gets a refusal that says why
+    /// that backend was used.
+    fn explain_backend_failure(&self, err: SandboxError) -> SandboxError {
+        let Some(reason) = self.auto_override_reason else {
+            return err;
+        };
+        let explain = |message: String| {
+            format!(
+                "runtime provider 'auto' selected the native Linux backend because {reason}, and that backend cannot run this policy on this host: {message}"
+            )
+        };
+        match err {
+            SandboxError::CreationFailed(message) => SandboxError::CreationFailed(explain(message)),
+            SandboxError::IsolationFailed(message) => {
+                SandboxError::IsolationFailed(explain(message))
+            }
+            SandboxError::SpawnFailed(message) => SandboxError::SpawnFailed(explain(message)),
+            SandboxError::Unsupported(message) => SandboxError::Unsupported(explain(message)),
+            other => other,
+        }
+    }
+}
+
+fn platform_backend_for_policy(policy: &Policy) -> Result<BackendChoice, SandboxError> {
+    #[cfg(target_os = "linux")]
+    {
+        platform_backend_for_policy_with(policy, &|| {
+            crate::linux::strategy::native_proxy_setup(policy).is_some()
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        match policy.runtime.containment {
+            RuntimeContainment::Process => {
+                process_backend_for_provider(policy.runtime.provider).map(BackendChoice::from)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_backend_for_policy_with(
+    policy: &Policy,
+    native_strict_proxy: &dyn Fn() -> bool,
+) -> Result<BackendChoice, SandboxError> {
     match policy.runtime.containment {
-        RuntimeContainment::Process => process_backend_for_provider(policy.runtime.provider),
+        RuntimeContainment::Process => {
+            if let Some(reason) = linux_auto_native_reason(policy, native_strict_proxy) {
+                tracing::info!(
+                    "runtime provider 'auto' selected the native Linux backend because {reason}"
+                );
+                return Ok(BackendChoice {
+                    backend: PlatformBackendSelection::LinuxNative,
+                    auto_override_reason: Some(reason),
+                });
+            }
+            process_backend_for_provider(policy.runtime.provider).map(BackendChoice::from)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const AUTO_NATIVE_FOR_BINARY_RULES: &str = "the policy has binary-restricted endpoint rules";
+#[cfg(target_os = "linux")]
+pub(crate) const AUTO_NATIVE_FOR_STRICT_PROXY: &str =
+    "the policy uses strict proxy mode and this host supports native strict proxy";
+#[cfg(target_os = "linux")]
+const AUTO_NATIVE_FOR_BYPASS_AUDIT: &str =
+    "the policy requires a bypass audit trail, which rootless MXC strict proxy does not record";
+
+/// Why `runtime.provider: auto` must use the native Linux backend instead of
+/// MXC for `policy`, or `None` when MXC is the right choice.
+///
+/// Only `auto` moves: an explicit `provider: mxc` keeps selecting MXC, whose
+/// backend refuses what it cannot run before launch. The native backend
+/// enforces the policy or fails closed itself; nothing here relaxes it.
+#[cfg(target_os = "linux")]
+fn linux_auto_native_reason(
+    policy: &Policy,
+    native_strict_proxy: &dyn Fn() -> bool,
+) -> Option<&'static str> {
+    use axis_core::policy::{Compatibility, NetworkMode};
+
+    if policy.runtime.provider != RuntimeProvider::Auto {
+        return None;
+    }
+    // MXC relays sandbox connections through slirp4netns and cannot
+    // attribute them to the program a binary-restricted endpoint rule names.
+    // The native backend enforces those rules with seccomp connect
+    // attribution.
+    if axis_core::connect_attribution::policy_requires_connect_attribution(policy) {
+        return Some(AUTO_NATIVE_FOR_BINARY_RULES);
+    }
+    match policy.network.mode {
+        // Native strict proxy records bypass attempts, so `auto` uses it
+        // wherever the host can set it up. Elsewhere MXC runs strict proxy
+        // rootless, without that audit trail.
+        NetworkMode::Proxy
+            if matches!(policy.network.bypass_audit, Compatibility::HardRequirement) =>
+        {
+            Some(AUTO_NATIVE_FOR_BYPASS_AUDIT)
+        }
+        NetworkMode::Proxy => native_strict_proxy().then_some(AUTO_NATIVE_FOR_STRICT_PROXY),
+        // Allow mode stays on MXC even on a host without its private-network
+        // dependencies: native allow mode shares the host network, including
+        // host loopback, so moving there would quietly widen what the
+        // workload can reach. MXC refuses such a launch and names what is
+        // missing.
+        NetworkMode::Allow | NetworkMode::Block => None,
     }
 }
 
@@ -883,6 +1024,72 @@ fn ensure_platform_backend_available(
             std::env::consts::OS
         )))
     }
+}
+
+/// Refuse `process.restrict_system_services` on a backend that cannot enforce
+/// it. The capability planner rejects it too, but not every backend consults
+/// the planner before launch, so this check keeps the refusal independent of
+/// that.
+fn ensure_system_service_restriction_enforced(
+    policy: &Policy,
+    backend: PlatformBackendSelection,
+) -> Result<(), SandboxError> {
+    refuse_unenforced_system_service_restriction(
+        policy,
+        backend_enforces_system_service_restriction(backend),
+    )
+}
+
+fn refuse_unenforced_system_service_restriction(
+    policy: &Policy,
+    enforced: bool,
+) -> Result<(), SandboxError> {
+    if policy.process.restrict_system_services && !enforced {
+        return Err(SandboxError::Unsupported(
+            "process.restrict_system_services is enforced only by the native macOS Seatbelt profile; this backend cannot enforce it, so the sandbox was not started"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Only the native macOS Seatbelt profile restricts Mach and sysctl access.
+/// On macOS that is the only backend `process_backend_for_provider` returns.
+fn backend_enforces_system_service_restriction(backend: PlatformBackendSelection) -> bool {
+    let _ = backend;
+    cfg!(target_os = "macos")
+}
+
+/// Address the proxy of a proxy-mode sandbox must listen on.
+///
+/// Linux strict proxy uses the host end of the per-sandbox network namespace.
+/// Rootless MXC strict proxy uses host loopback instead, where the proxy
+/// serves only the sandbox's own processes.
+pub fn proxy_bind_addr(id: SandboxId, policy: &Policy, port: u16) -> std::net::SocketAddr {
+    #[cfg(target_os = "linux")]
+    if matches!(policy.network.mode, axis_core::policy::NetworkMode::Proxy)
+        && !rootless_mxc_proxy(policy, crate::linux::strategy::native_proxy_setup(policy))
+    {
+        return crate::linux::netns::proxy_bind_addr(id, port);
+    }
+    let _ = (id, policy);
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Whether `policy` runs strict proxy on MXC's private network: MXC is the
+/// backend and AXIS cannot build the host network namespace itself.
+#[cfg(target_os = "linux")]
+fn rootless_mxc_proxy(
+    policy: &Policy,
+    native_setup: Option<crate::linux::strategy::ProxyNetworkSetup>,
+) -> bool {
+    use crate::linux::strategy::ProxyNetworkSetup;
+
+    native_setup != Some(ProxyNetworkSetup::IpNetnsWithCapNetAdmin)
+        && matches!(
+            platform_backend_for_policy_with(policy, &|| native_setup.is_some()),
+            Ok(choice) if choice.backend == PlatformBackendSelection::LinuxMxc
+        )
 }
 
 /// Platform-specific sandbox implementation trait.
@@ -1015,6 +1222,9 @@ mod tests {
             ),
             None
         );
+        // Skipped on Windows, where the backend ignores it; elsewhere it is
+        // a real path outside the token dir.
+        assert_eq!(covering(&["/usr".into()], &[], &workspace), None);
         for unresolvable in ["relative/path", "~other/dir"] {
             assert_eq!(
                 covering(&[unresolvable.into()], &[], &workspace),
@@ -1065,6 +1275,7 @@ mod tests {
                 filesystem: FilesystemPolicy::default(),
                 process: ProcessPolicy::default(),
                 network: NetworkPolicy {
+                    bypass_audit: Default::default(),
                     mode: NetworkMode::Allow,
                     policies: Vec::new(),
                 },
@@ -1197,25 +1408,371 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_mxc_managed_home_accepts_bundled_policies_with_unix_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+
+        with_home(home.path(), || {
+            for (name, yaml) in [
+                ("minimal", include_str!("../../../policies/minimal.yaml")),
+                (
+                    "coding-agent",
+                    include_str!("../../../policies/coding-agent.yaml"),
+                ),
+            ] {
+                let mut config = test_config();
+                config.policy = Policy::from_yaml(yaml).unwrap();
+                config.workspace_dir = workspace.path().to_path_buf();
+                assert!(
+                    config
+                        .policy
+                        .filesystem
+                        .read_only
+                        .iter()
+                        .any(|path| path.starts_with('/')),
+                    "{name} no longer has a Unix-only path to test"
+                );
+
+                prepare_managed_agent_workspace(
+                    &mut config,
+                    true,
+                    PlatformBackendSelection::WindowsMxc,
+                )
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            }
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn process_runtime_provider_selects_linux_backend() {
         let mut policy = test_config().policy;
         assert_eq!(
-            platform_backend_for_policy(&policy).unwrap(),
+            platform_backend_for_policy(&policy).unwrap().backend,
             PlatformBackendSelection::LinuxMxc
         );
 
         policy.runtime.provider = RuntimeProvider::Mxc;
         assert_eq!(
-            platform_backend_for_policy(&policy).unwrap(),
+            platform_backend_for_policy(&policy).unwrap().backend,
             PlatformBackendSelection::LinuxMxc
         );
 
         policy.runtime.provider = RuntimeProvider::AxisNative;
         assert_eq!(
-            platform_backend_for_policy(&policy).unwrap(),
+            platform_backend_for_policy(&policy).unwrap().backend,
             PlatformBackendSelection::LinuxNative
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_provider_selects_native_backend_for_binary_restricted_endpoints() {
+        let mut policy = binary_restricted_proxy_policy();
+
+        // MXC cannot attribute connections it relays through slirp4netns, so
+        // `auto` uses the native backend, which enforces binary attribution.
+        // Binary rules are named even though strict proxy alone would move.
+        policy.runtime.provider = RuntimeProvider::Auto;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            BackendChoice {
+                backend: PlatformBackendSelection::LinuxNative,
+                auto_override_reason: Some(AUTO_NATIVE_FOR_BINARY_RULES),
+            }
+        );
+
+        // An explicit MXC choice is honoured; the MXC backend then refuses
+        // the policy before launch.
+        policy.runtime.provider = RuntimeProvider::Mxc;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            PlatformBackendSelection::LinuxMxc.into()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn binary_restricted_proxy_policy() -> Policy {
+        let mut policy = test_config().policy;
+        policy.network.mode = NetworkMode::Proxy;
+        policy
+            .network
+            .policies
+            .push(axis_core::policy::EndpointPolicy {
+                name: "attributed".into(),
+                endpoints: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "host": "example.com",
+                        "port": 443
+                    }))
+                    .unwrap(),
+                ],
+                binaries: vec![axis_core::policy::BinaryMatch {
+                    path: "/usr/bin/curl".into(),
+                }],
+            });
+        policy
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_provider_selects_native_backend_for_strict_proxy_where_the_host_supports_it() {
+        let mut policy = test_config().policy;
+        policy.network.mode = NetworkMode::Proxy;
+
+        policy.runtime.provider = RuntimeProvider::Auto;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            BackendChoice {
+                backend: PlatformBackendSelection::LinuxNative,
+                auto_override_reason: Some(AUTO_NATIVE_FOR_STRICT_PROXY),
+            }
+        );
+        // Elsewhere MXC runs strict proxy rootless, unless the policy requires
+        // the bypass audit trail only native strict proxy records.
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| false).unwrap(),
+            PlatformBackendSelection::LinuxMxc.into()
+        );
+        policy.network.bypass_audit = Compatibility::HardRequirement;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| false).unwrap(),
+            BackendChoice {
+                backend: PlatformBackendSelection::LinuxNative,
+                auto_override_reason: Some(AUTO_NATIVE_FOR_BYPASS_AUDIT),
+            }
+        );
+        policy.network.bypass_audit = Compatibility::BestEffort;
+
+        policy.runtime.provider = RuntimeProvider::Mxc;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            PlatformBackendSelection::LinuxMxc.into()
+        );
+
+        policy.runtime.provider = RuntimeProvider::AxisNative;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            PlatformBackendSelection::LinuxNative.into()
+        );
+
+        // Block mode needs no outbound path and stays on MXC.
+        policy.runtime.provider = RuntimeProvider::Auto;
+        policy.network.mode = NetworkMode::Block;
+        assert_eq!(
+            platform_backend_for_policy_with(&policy, &|| true).unwrap(),
+            PlatformBackendSelection::LinuxMxc.into()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_proxy_leaves_the_host_network_namespace_only_for_rootless_mxc() {
+        use crate::linux::strategy::ProxyNetworkSetup::{
+            AxisNetnsHelperLaunch as Helper, IpNetnsWithCapNetAdmin as HostNetns,
+        };
+        use RuntimeProvider::{Auto, AxisNative, Mxc};
+
+        let mut policy = test_config().policy;
+        policy.network.mode = NetworkMode::Proxy;
+        for (provider, native_setup, rootless) in [
+            (AxisNative, None, false),
+            (AxisNative, Some(Helper), false),
+            (AxisNative, Some(HostNetns), false),
+            (Mxc, None, true),
+            // MXC cannot run behind the helper.
+            (Mxc, Some(Helper), true),
+            (Mxc, Some(HostNetns), false),
+            (Auto, None, true),
+            (Auto, Some(Helper), false),
+            (Auto, Some(HostNetns), false),
+        ] {
+            policy.runtime.provider = provider;
+            assert_eq!(
+                rootless_mxc_proxy(&policy, native_setup),
+                rootless,
+                "{provider:?} {native_setup:?}"
+            );
+        }
+
+        // A required bypass audit trail keeps `auto` on the native backend.
+        policy.runtime.provider = Auto;
+        policy.network.bypass_audit = Compatibility::HardRequirement;
+        assert!(!rootless_mxc_proxy(&policy, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_provider_keeps_allow_mode_on_mxc_when_its_private_network_is_missing() {
+        use axis_core::capability::DependencyState;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::linux::mxc::test_private_network_override::set(Some(
+                    DependencyState::Present,
+                ));
+            }
+        }
+        let _reset = Reset;
+        let mut policy = test_config().policy;
+        policy.network.mode = NetworkMode::Allow;
+
+        // Native allow mode would share the host network, so `auto` does not
+        // move there on a host without MXC's private network; the MXC backend
+        // refuses the launch and names what is missing.
+        for state in [
+            DependencyState::Missing,
+            DependencyState::Malformed,
+            DependencyState::PermissionDenied,
+        ] {
+            crate::linux::mxc::test_private_network_override::set(Some(state));
+            for provider in [RuntimeProvider::Auto, RuntimeProvider::Mxc] {
+                policy.runtime.provider = provider;
+                assert_eq!(
+                    platform_backend_for_policy(&policy).unwrap(),
+                    PlatformBackendSelection::LinuxMxc.into(),
+                    "{provider:?} {state:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automatic_native_selection_is_named_in_every_backend_setup_error() {
+        let choice = BackendChoice {
+            backend: PlatformBackendSelection::LinuxNative,
+            auto_override_reason: Some(AUTO_NATIVE_FOR_STRICT_PROXY),
+        };
+        let prefix = format!(
+            "runtime provider 'auto' selected the native Linux backend because {AUTO_NATIVE_FOR_STRICT_PROXY}"
+        );
+        let cases = [
+            (
+                SandboxError::CreationFailed("cause".into()),
+                "sandbox creation failed: ",
+            ),
+            (
+                SandboxError::IsolationFailed("cause".into()),
+                "isolation setup failed: ",
+            ),
+            (
+                SandboxError::SpawnFailed("cause".into()),
+                "process spawn failed: ",
+            ),
+            (
+                SandboxError::Unsupported("cause".into()),
+                "platform not supported: ",
+            ),
+        ];
+        for (err, display_prefix) in cases {
+            let variant = std::mem::discriminant(&err);
+            let explained = choice.explain_backend_failure(err);
+            assert_eq!(std::mem::discriminant(&explained), variant, "{explained:?}");
+            let message = explained.to_string();
+            assert!(
+                message.starts_with(&format!("{display_prefix}{prefix}")),
+                "{message}"
+            );
+            assert!(message.ends_with(": cause"), "{message}");
+        }
+
+        // Errors that carry no message pass through unchanged.
+        let id = SandboxId::new();
+        let err = choice.explain_backend_failure(SandboxError::NotFound(id));
+        assert!(matches!(err, SandboxError::NotFound(found) if found == id));
+
+        // Explicit choices pass backend errors through unchanged.
+        let err = BackendChoice::from(PlatformBackendSelection::LinuxNative)
+            .explain_backend_failure(SandboxError::IsolationFailed("unchanged".into()));
+        assert_eq!(err.to_string(), "isolation setup failed: unchanged");
+    }
+
+    #[test]
+    fn unenforced_system_service_restriction_is_refused() {
+        let mut policy = test_config().policy;
+
+        // Not requested: any backend may launch.
+        assert!(refuse_unenforced_system_service_restriction(&policy, false).is_ok());
+
+        policy.process.restrict_system_services = true;
+        assert!(refuse_unenforced_system_service_restriction(&policy, true).is_ok());
+        let err = refuse_unenforced_system_service_restriction(&policy, false).unwrap_err();
+        assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("process.restrict_system_services"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn only_the_macos_backend_enforces_the_system_service_restriction() {
+        let backend = process_backend_for_provider(RuntimeProvider::Auto).unwrap();
+        assert_eq!(
+            backend_enforces_system_service_restriction(backend),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_refuses_system_service_restriction_on_every_linux_backend() {
+        for backend in [
+            PlatformBackendSelection::LinuxNative,
+            PlatformBackendSelection::LinuxMxc,
+            PlatformBackendSelection::LinuxVxn,
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut config = test_config();
+            config.policy.process.restrict_system_services = true;
+            config.workspace_dir = workspace.path().to_path_buf();
+            disable_resource_limits(&mut config);
+
+            let err = match Sandbox::create_inner_with_backend(config, true, backend.into()) {
+                Ok(_) => panic!("{backend:?} must refuse process.restrict_system_services"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, SandboxError::Unsupported(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("process.restrict_system_services"),
+                "{backend:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_names_the_automatic_selection_when_the_native_backend_refuses() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        // Proxy mode without a proxy port cannot be set up by the native
+        // backend on any host, so its construction fails before launch.
+        config.policy.network.mode = NetworkMode::Proxy;
+        config.proxy_port = 0;
+        config.workspace_dir = workspace.path().to_path_buf();
+        disable_resource_limits(&mut config);
+        let choice = BackendChoice {
+            backend: PlatformBackendSelection::LinuxNative,
+            auto_override_reason: Some(AUTO_NATIVE_FOR_STRICT_PROXY),
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let err = match with_home(home.path(), || {
+            Sandbox::create_inner_with_backend(config, true, choice)
+        }) {
+            Ok(_) => panic!("native backend setup should fail before launch"),
+            Err(err) => err,
+        };
+
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "runtime provider 'auto' selected the native Linux backend because {AUTO_NATIVE_FOR_STRICT_PROXY}"
+            )),
+            "{message}"
         );
     }
 
@@ -1224,13 +1781,13 @@ mod tests {
     fn process_runtime_provider_selects_windows_backend() {
         let mut policy = test_config().policy;
         assert_eq!(
-            platform_backend_for_policy(&policy).unwrap(),
+            platform_backend_for_policy(&policy).unwrap().backend,
             PlatformBackendSelection::WindowsMxc
         );
 
         policy.runtime.provider = RuntimeProvider::Mxc;
         assert_eq!(
-            platform_backend_for_policy(&policy).unwrap(),
+            platform_backend_for_policy(&policy).unwrap().backend,
             PlatformBackendSelection::WindowsMxc
         );
 
@@ -1446,7 +2003,7 @@ mod tests {
             let err = match Sandbox::create_inner_with_backend(
                 config,
                 true,
-                PlatformBackendSelection::LinuxMxc,
+                PlatformBackendSelection::LinuxMxc.into(),
             ) {
                 Ok(_) => panic!("MXC backend setup should fail before launch"),
                 Err(err) => err,
@@ -2487,7 +3044,7 @@ mod tests {
             let err = match Sandbox::create_inner_with_backend(
                 config,
                 true,
-                PlatformBackendSelection::LinuxMxc,
+                PlatformBackendSelection::LinuxMxc.into(),
             ) {
                 Ok(_) => panic!("MXC backend setup should fail for unsupported proxy mode"),
                 Err(err) => err,
@@ -2537,7 +3094,8 @@ mod tests {
         config.policy.filesystem.compatibility = Compatibility::HardRequirement;
         disable_resource_limits(&mut config);
 
-        let err = match Sandbox::create(config) {
+        let home = tempfile::tempdir().unwrap();
+        let err = match with_home(home.path(), || Sandbox::create(config)) {
             Ok(_) => panic!("default MXC backend should reject unsupported filesystem semantics"),
             Err(err) => err,
         };

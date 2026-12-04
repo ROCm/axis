@@ -87,7 +87,8 @@ COMMON_RELEASE_ENVIRONMENT = {
     "SOURCE_DATE_EPOCH": "315532800",
     "RUST_TOOLCHAIN": "1.95.0",
     "MXC_REPOSITORY": "https://github.com/microsoft/mxc",
-    "MXC_REF": "1736b48398c3fe4d1315b2311c0951cc893eb3ae",
+    "MXC_REF": "7bf210247986cb73b1b314df60c2f1109c479c0b",
+    "MXC_WINDOWS_REF": "fda29ac63bc306b7f97f3b86b4b63d44f7f40cf2",
 }
 PACKAGE_ENVIRONMENT = {
     "CARGO_DEB_VERSION": "3.6.4",
@@ -124,7 +125,7 @@ EXACT_RELEASE_JOB_DIGESTS = {
     "identity": "6a0829b6d0fca5d53cbc17051cb8e095cec10af735aa5fe7ecfc5b4087ba063a",
     "gate": "6c2c7b11eefc3f57f2e94c391ad7bbba235c46cc3944ad06fec7a9f245fa41ad",
     "gui": "385abeea4a0aac4cb93b8fc4f50c08bdf89d6949b9a217c2c000efa04bc3eaeb",
-    "build": "f8c8eeaf8358ef28b93638a32c091ee3ae79d8128e182467a8e16621c9857cb4",
+    "build": "91b352eeb4188edd6d50e5fbc4522da33f95e8b8ae97209a1416f6a5942531d8",
     "package-linux": "33f8038e28b58b653147510eac3f2a284c73c98abef13bbc6d628690278e91c4",
     "sbom": "6bd541ff08680a29119a5088b8d29d18d843d701bba7d2e1cb0f83f4877460c1",
     "checksums": "fc4e16e505ca0b1615f92184a47701a1fee165c9c84faa89c18fd4c68c424244",
@@ -135,7 +136,7 @@ EXACT_NIGHTLY_JOB_DIGESTS = {
     "source": "396c0c9226914fc2d6d77d0abc0962b816b24fdb585f970ecd485b1d536e8443",
     "gate": "ccc3041871c557de8f4d4dda8f22e76b93948bd6f2aec6d7d623a4637292fc12",
     "gui": "d2e806ebd8d87b3d84ea52d7d7b8f171117bc344abfd76e0e77c7f46e1e2e740",
-    "build": "1b8e324cf82d9d3c1e000278060a1480282d1c2c467292f5683da8c2c418abba",
+    "build": "6965d2ae87fea5715885fc4e3a3fdb8f6d3486e2b1331e6a2758314153daa4a1",
     "sbom": "10e8e7caa4982974d3bacfc5fb6a0561459f3f6049849089724b18cbacf92680",
     "checksums": "a49bf91fc21806960ce8e444c4e5ea615798c8f4f518f94c1e7765113e808a63",
     "attest": "a3817a26b1b2d37b42d5987e5d446822f862a3f1c98988e6811188b0a721c291",
@@ -219,7 +220,6 @@ REVIEWED_BASH_CONTROL_HEADERS = {
     "--ro-bind / / -- true; then",
     'if [ -f "$state" ]; then',
     'if [ "$PLATFORM" = "linux-x86_64" ]; then',
-    'if [ "$RUNNER_OS" = "Linux" ]; then',
     'if [ -e "$sidecar" ]; then',
     "for binary in axis axisd axis-seccomp-launcher axis-netns-helper; do",
     "while IFS= read -r -d '' artifact; do",
@@ -923,9 +923,7 @@ def verify_common_release_build(workflow: dict[str, Any], *, nightly: bool) -> N
         "shell": "pwsh",
         "run": """$mxcDir = Join-Path $env:RUNNER_TEMP "mxc"
 git clone --filter=blob:none $env:MXC_REPOSITORY $mxcDir
-git -C $mxcDir checkout $env:MXC_REF
-Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "third_party\\mxc\\patches\\*.patch") |
-  Sort-Object Name | ForEach-Object { git -C $mxcDir apply --whitespace=error $_.FullName }
+git -C $mxcDir checkout $env:MXC_WINDOWS_REF
 Push-Location (Join-Path $mxcDir "src")
 cargo build --release -p wxc --no-default-features --locked --target ${{ matrix.target }}
 Pop-Location
@@ -934,21 +932,45 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
     }
     if windows_mxc_step != expected_windows_mxc_step:
         raise WorkflowError("MXC Windows build step is not exact")
-    package_step = require_step(
-        build, "Package (Unix)", condition="runner.os != 'Windows'"
-    )
-    require_command_line(
-        package_step,
-        'cp "$target_dir/lxc-exec" "$package_dir/"',
+    package_run = 'scripts/package_unix_archive.sh "$PLATFORM" "target/$TARGET/release"'
+    package_argv = [
+        "scripts/package_unix_archive.sh",
+        "$PLATFORM",
+        "target/$TARGET/release",
+    ]
+    if not nightly:
+        package_run += " README.md"
+        package_argv.append("README.md")
+    require_exact_command_step(
+        build,
+        {
+            "name": "Package (Unix)",
+            "if": "runner.os != 'Windows'",
+            "env": {
+                "PLATFORM": "${{ matrix.platform }}",
+                "TARGET": "${{ matrix.target }}",
+            },
+            "run": package_run,
+        },
+        package_argv,
         "Unix package step",
-        controls=('if [ "$PLATFORM" = "linux-x86_64" ]; then',),
     )
-    require_command_line(
-        package_step,
-        'cp "$target_dir/axis-seccomp-launcher" "$package_dir/"',
-        "Unix package step",
-        controls=('if [ "$PLATFORM" = "linux-x86_64" ]; then',),
+    windows_package_run = (
+        '.\\scripts\\package_windows_archive.ps1 "target/$env:TARGET/release"'
     )
+    if not nightly:
+        windows_package_run += " README.md"
+    windows_package_step = require_step(
+        build, "Package (Windows)", condition="runner.os == 'Windows'"
+    )
+    if windows_package_step != {
+        "name": "Package (Windows)",
+        "if": "runner.os == 'Windows'",
+        "shell": "pwsh",
+        "env": {"TARGET": "${{ matrix.target }}"},
+        "run": windows_package_run,
+    }:
+        raise WorkflowError("Windows package step is not exact")
     unix_name = (
         "Verify Unix nightly archive" if nightly else "Verify Unix release archive"
     )
@@ -975,9 +997,7 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
                 '"dist/axis-$env:PLATFORM.zip" "axis-$env:PLATFORM" '
                 "--require axis.exe --require axisd.exe "
                 "--require wxc-exec.exe "
-                "--require axis-wfp-broker.exe "
                 "--require axis-ssh-proxy.exe "
-                "--require install_windows_wfp_broker.ps1 "
                 "--require REPRODUCIBILITY.json"
             ),
         },
@@ -993,27 +1013,11 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
             "--require",
             "wxc-exec.exe",
             "--require",
-            "axis-wfp-broker.exe",
-            "--require",
             "axis-ssh-proxy.exe",
-            "--require",
-            "install_windows_wfp_broker.ps1",
             "--require",
             "REPRODUCIBILITY.json",
         ],
         f"{windows_name} step",
-    )
-    require_command_line(
-        package_step,
-        'cp "packaging/reproducibility/core-${PLATFORM%%-*}.json" '
-        '"$package_dir/REPRODUCIBILITY.json"',
-        "Unix package step",
-    )
-    require_command_line(
-        package_step,
-        'cp packaging/runtime/core-linux.json "$package_dir/RUNTIME_DEPENDENCIES.json"',
-        "Unix package step",
-        controls=('if [ "$PLATFORM" = "linux-x86_64" ]; then',),
     )
     linux_rebuild = require_step(
         build,
@@ -1724,9 +1728,7 @@ done
         "shell": "pwsh",
         "run": """$mxcDir = Join-Path $env:RUNNER_TEMP "mxc"
 git clone --filter=blob:none $env:MXC_REPOSITORY $mxcDir
-git -C $mxcDir checkout $env:MXC_REF
-Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "third_party\\mxc\\patches\\*.patch") |
-  Sort-Object Name | ForEach-Object { git -C $mxcDir apply --whitespace=error $_.FullName }
+git -C $mxcDir checkout $env:MXC_WINDOWS_REF
 Push-Location (Join-Path $mxcDir "src")
 cargo build --release -p wxc --no-default-features --locked
 Pop-Location
@@ -2174,13 +2176,108 @@ done
         )
 
 
+SCRIPT_MXC_PINS = (
+    (
+        "scripts/build_install_archive.sh",
+        re.compile(r'^MXC_REF="\$\{MXC_REF:-([0-9a-f]{40})\}"$', re.MULTILINE),
+        "MXC_REF",
+    ),
+    (
+        "scripts/setup_windows_mxc.ps1",
+        re.compile(r'^\$mxcRef = "([0-9a-f]{40})"$', re.MULTILINE),
+        "MXC_WINDOWS_REF",
+    ),
+)
+
+
+def verify_script_mxc_pins(repository_root: Path) -> None:
+    for relative_path, pattern, variable in SCRIPT_MXC_PINS:
+        text = (repository_root / relative_path).read_text(encoding="utf-8")
+        pins = pattern.findall(text)
+        if len(pins) != 1:
+            raise WorkflowError(f"{relative_path} must pin exactly one MXC ref")
+        expected = COMMON_RELEASE_ENVIRONMENT[variable]
+        if pins[0] != expected:
+            raise WorkflowError(
+                f"{relative_path} pins MXC {pins[0]}, but {variable} is {expected}"
+            )
+
+
+PR_LABELS_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
+PR_LABELS_TRIGGERS = {
+    "pull_request": {
+        "types": [
+            "opened",
+            "reopened",
+            "synchronize",
+            "edited",
+            "ready_for_review",
+            "converted_to_draft",
+        ]
+    },
+    "push": {"branches": ["main"]},
+    "schedule": [{"cron": "4-59/10 * * * *"}],
+    "workflow_dispatch": None,
+}
+PR_LABELS_JOB = {
+    "name": "Sync pull request labels",
+    "if": (
+        "github.repository == 'ROCm/axis' && (github.event_name != 'pull_request' "
+        "|| github.event.pull_request.head.repo.full_name == github.repository)"
+    ),
+    "runs-on": "ubuntu-24.04",
+    "timeout-minutes": 10,
+    "permissions": {"contents": "read", "checks": "read", "pull-requests": "write"},
+    "steps": [
+        {
+            "uses": CHECKOUT_ACTION,
+            "with": {
+                "ref": "main",
+                "persist-credentials": False,
+                "sparse-checkout": "scripts/pr_labels.py",
+                "sparse-checkout-cone-mode": False,
+            },
+        },
+        {
+            "name": "Sync labels",
+            "env": {
+                "GH_TOKEN": "${{ github.token }}",
+                "PULL_REQUEST": "${{ github.event.pull_request.number }}",
+            },
+            "run": (
+                'python3 scripts/pr_labels.py --repository "$GITHUB_REPOSITORY" '
+                '--pull-request "$PULL_REQUEST"'
+            ),
+        },
+    ],
+}
+
+
+def verify_pr_labels_workflow(workflow: dict[str, Any]) -> None:
+    # The job's token can write labels, so it must only ever run main's
+    # script: no trigger that gives fork pull requests a write token, and no
+    # checkout of pull request code.
+    if set(workflow) != PR_LABELS_KEYS:
+        raise WorkflowError(
+            f"PR labels workflow has unreviewed top-level keys: {sorted(workflow)}"
+        )
+    require_exact_jobs(workflow, {"label"}, "PR labels workflow")
+    require_permissions(workflow, {"contents": "read"}, "PR labels workflow")
+    if workflow["on"] != PR_LABELS_TRIGGERS:
+        raise WorkflowError("PR labels workflow has unreviewed triggers")
+    if require_job(workflow, "label") != PR_LABELS_JOB:
+        raise WorkflowError("PR labels job does not match its reviewed definition")
+
+
 def verify_repository_workflows(repository_root: Path) -> None:
+    verify_script_mxc_pins(repository_root)
     workflows = repository_root / ".github/workflows"
     verify_release_workflow(load_workflow(workflows / "release.yml"))
     verify_nightly_workflow(load_workflow(workflows / "nightly.yml"))
     verify_gui_workflow(load_workflow(workflows / "gui-release.yml"))
     verify_ci_workflow(load_workflow(workflows / "ci.yml"))
     verify_security_workflow(load_workflow(workflows / "security.yml"))
+    verify_pr_labels_workflow(load_workflow(workflows / "pr-labels.yml"))
 
 
 def main() -> int:

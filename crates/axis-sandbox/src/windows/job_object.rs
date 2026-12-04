@@ -7,13 +7,13 @@
 //! CPU rate caps, and KILL_ON_JOB_CLOSE (if AXIS crashes, all sandbox
 //! processes die automatically). No admin required.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, OpenProcess,
 };
 use windows::Win32::System::Threading::{PROCESS_SET_QUOTA, PROCESS_TERMINATE};
-use windows::core::HSTRING;
 
 /// Wrapper around a Win32 Job Object handle.
 pub struct JobHandle {
@@ -33,32 +33,30 @@ impl Drop for JobHandle {
     }
 }
 
-/// Create a Job Object with resource limits.
-pub fn create_job_object(
-    name: &str,
+/// Kill-on-close Job Object that also carries the sandbox resource limits.
+/// Breakaway is not permitted, so every descendant (including the MXC
+/// BaseContainer child) is accounted here. A zero value leaves that limit off.
+/// The job is unnamed: `CreateJobObjectW` opens an existing job of the same
+/// name, which another process could create and hold open.
+pub fn create_limited_kill_on_close_job(
     max_processes: u32,
     max_memory_mb: u64,
     cpu_rate_percent: u32,
 ) -> Result<JobHandle, String> {
-    let job_name = HSTRING::from(name);
-
-    let handle = unsafe { CreateJobObjectW(None, &job_name) }
+    let handle = unsafe { CreateJobObjectW(None, None) }
         .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
-
-    // Set extended limit information.
     let job = JobHandle { handle };
     let mut ext_info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if max_processes > 0 {
+        flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         ext_info.BasicLimitInformation.ActiveProcessLimit = max_processes;
     }
-    ext_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        // NOTE: DIE_ON_UNHANDLED_EXCEPTION removed — V8/Node.js uses SEH for
-        // stack guards and GC, so this flag kills Node-based agents immediately.
-        // | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-        | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-    ext_info.ProcessMemoryLimit = (max_memory_mb * 1024 * 1024) as usize;
-
+    if max_memory_mb > 0 {
+        flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        ext_info.JobMemoryLimit = (max_memory_mb * 1024 * 1024) as usize;
+    }
+    ext_info.BasicLimitInformation.LimitFlags = flags;
     unsafe {
         SetInformationJobObject(
             job.handle,
@@ -68,19 +66,15 @@ pub fn create_job_object(
         )
     }
     .map_err(|e| format!("SetInformationJobObject (limits) failed: {e}"))?;
-
-    // Set CPU rate control.
     if cpu_rate_percent > 0 {
         let mut cpu_info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
             ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
             ..Default::default()
         };
-        // CpuRate is in hundredths of a percent (100 = 1%, 10000 = 100%).
         let processors = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
         cpu_info.Anonymous.CpuRate = (cpu_rate_percent * 100)
             .div_ceil(processors)
             .clamp(1, 10_000);
-
         unsafe {
             SetInformationJobObject(
                 job.handle,
@@ -91,38 +85,21 @@ pub fn create_job_object(
         }
         .map_err(|e| format!("SetInformationJobObject (CPU) failed: {e}"))?;
     }
-
-    tracing::info!(
-        "job object '{name}': max_procs={max_processes}, max_mem={max_memory_mb}MB, cpu={cpu_rate_percent}%"
-    );
-
     Ok(job)
 }
 
-/// Create a Job Object used only as a fail-closed process-tree lifetime guard.
-/// Resource limits are added separately once their accounting semantics have
-/// been proven for the selected backend.
-pub fn create_kill_on_close_job(name: &str) -> Result<JobHandle, String> {
-    let job_name = HSTRING::from(name);
-    let handle = unsafe { CreateJobObjectW(None, &job_name) }
-        .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
-    let job = JobHandle { handle };
-    let mut ext_info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // MXC's BaseContainer child may explicitly break away before it is placed
-    // in MXC's child-only resource Job. Silent breakaway remains disabled, so
-    // ordinary descendants cannot escape this lifecycle boundary.
-    ext_info.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-    unsafe {
-        SetInformationJobObject(
-            job.handle,
-            JobObjectExtendedLimitInformation,
-            &ext_info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
+/// Resume every thread of a process created with CREATE_SUSPENDED, through a
+/// process handle with PROCESS_SUSPEND_RESUME access. Fails once the process
+/// is exiting.
+pub fn resume_process(process: BorrowedHandle<'_>) -> Result<(), String> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> NTSTATUS;
     }
-    .map_err(|e| format!("SetInformationJobObject (lifetime guard) failed: {e}"))?;
-    Ok(job)
+
+    unsafe { NtResumeProcess(HANDLE(process.as_raw_handle())) }
+        .ok()
+        .map_err(|e| format!("NtResumeProcess failed: {e}"))
 }
 
 /// Assign a process to a Job Object by PID.
@@ -137,4 +114,45 @@ pub fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), String> {
     }
 
     result.map_err(|e| format!("AssignProcessToJobObject failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn resume_process_runs_a_suspended_child_and_refuses_an_exited_one() {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 7"])
+            .creation_flags(CREATE_SUSPENDED)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn suspended cmd.exe");
+        let job = create_limited_kill_on_close_job(0, 0, 0).expect("create job");
+        assign_process_to_job(&job, child.id()).expect("assign child to job");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child ran before resume"
+        );
+
+        resume_process(child.as_handle()).expect("resume suspended child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "resumed child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(7));
+        assert!(resume_process(child.as_handle()).is_err());
+    }
 }

@@ -44,9 +44,9 @@ dependency gates, and status meanings.
 
 | Platform | Current process default | Decision |
 | --- | --- | --- |
-| Linux | `mxc-linux-bubblewrap` | Use the MXC process backend by default while AXIS supplies seccomp, resource, credential, proxy policy, and cleanup layers around it. |
+| Linux | `mxc-linux-bubblewrap` for block and allow mode, and for strict proxy on hosts without native netns privileges | Use the MXC process backend by default while AXIS supplies seccomp, resource, credential, proxy policy, and cleanup layers around it. `runtime.provider: auto` selects `axis-native-linux` instead for binary-restricted endpoint rules, for strict proxy with `network.bypass_audit: hard_requirement`, and for strict proxy on hosts that can run it natively (root, the ambient netns capabilities, or `axis-netns-helper`), because the native path records bypass attempts. Elsewhere strict proxy runs rootless on MXC's private network, which blocks bypass attempts without recording them. Allow mode stays on MXC even on hosts without its private-network dependencies, where the launch is refused with what is missing rather than moved to the native backend, whose allow mode shares the host network; see the Backend Selection Rules in the [AXIS Isolation Contract](axis-isolation-contract.md). |
 | macOS | `axis-native-macos-seatbelt` | Retain native default while direct Seatbelt profile generation remains the proven no-extra-runtime path. |
-| Windows | `mxc-windows-processcontainer` | Require packaged MXC BaseContainer with least-privilege mode while AXIS rejects unsupported policy surfaces and owns sanitized executor launch, timeout, and cleanup. AppContainer/DACL fallback remains disabled, and the legacy native host-spawn path is disabled. |
+| Windows | `mxc-windows-processcontainer` | Require packaged MXC BaseContainer while AXIS rejects unsupported policy surfaces and owns sanitized executor launch, Job Object resource limits, timeout, and cleanup. MXC 1.x has no least-privilege (LPAC) mode, so `process.identity: isolated` is rejected; see [Windows MXC 1.x Backend](windows-mxc-1.md). AppContainer/DACL fallback remains disabled, and the legacy native host-spawn path is disabled. |
 
 Non-default MXC process backends are candidates. They can become defaults only
 after they match AXIS policy semantics and have benchmark evidence for startup,

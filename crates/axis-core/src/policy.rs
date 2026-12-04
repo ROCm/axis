@@ -472,6 +472,33 @@ impl RuntimeProvider {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_mach_service_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !name.is_empty()
+        && name.len() <= 256
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'-' | b'_' | b'@'))
+}
+
+fn is_exact_sysctl_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains("..")
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_'))
+}
+
 /// Filesystem access policy — controls what paths the sandboxed process can read/write.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -492,6 +519,14 @@ pub struct FilesystemPolicy {
     /// read-only lease: the agent can read its code but not modify it.
     #[serde(default)]
     pub workspace_read_only: bool,
+
+    /// Windows MXC 1.x only: let the sandbox enumerate every ancestor of a
+    /// grant, which path canonicalization (Node's JS `realpath`) needs. MXC
+    /// applies enumeration to the whole subtree, so an ancestor such as `C:\`
+    /// exposes the names, sizes and times of every file below it that NTFS
+    /// does not separately deny. Contents stay unreadable. Off by default.
+    #[serde(default)]
+    pub windows_enumerate_ancestors: bool,
 
     #[serde(default = "default_compatibility")]
     pub compatibility: Compatibility,
@@ -545,6 +580,36 @@ pub struct ProcessPolicy {
     /// Maximum wall-clock time in seconds before auto-destroy. None = no timeout.
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+
+    /// Windows only: allow Win32k system calls inside the BaseContainer.
+    /// USER32 initialization needs them, so PowerShell, Git for Windows,
+    /// `whoami` and most GUI-linked console tools fail with
+    /// STATUS_DLL_INIT_FAILED without this. Clipboard access and synthetic
+    /// input injection stay denied.
+    #[serde(default)]
+    pub windows_win32k: bool,
+
+    /// Replace the blanket Mach and sysctl access with a fixed allowlist.
+    /// `false` (the default) keeps `(allow mach*)` and `(allow sysctl-read)`
+    /// on the native macOS Seatbelt profile.
+    ///
+    /// Only the native macOS Seatbelt backend enforces this. Every other
+    /// backend refuses a policy that sets it, so the launch fails before user
+    /// code runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restrict_system_services: bool,
+
+    /// Extra Mach service names allowed when `restrict_system_services` is
+    /// set, such as `com.apple.SecurityServer` for the Keychain. macOS only.
+    /// Allowing a name lets the workload look the service up; the service may
+    /// still need other access to work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos_mach_lookup: Vec<String>,
+
+    /// Extra exact sysctl names allowed when `restrict_system_services` is
+    /// set. Prefixes are not accepted. macOS only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos_sysctl_read: Vec<String>,
 }
 
 impl Default for ProcessPolicy {
@@ -558,6 +623,10 @@ impl Default for ProcessPolicy {
             identity: ProcessIdentity::default(),
             child_processes: ChildProcessPolicy::default(),
             timeout_sec: None,
+            windows_win32k: false,
+            restrict_system_services: false,
+            macos_mach_lookup: Vec::new(),
+            macos_sysctl_read: Vec::new(),
         }
     }
 }
@@ -569,6 +638,28 @@ impl ProcessPolicy {
                 "cpu_rate_percent must be 0..=100, got {}",
                 self.cpu_rate_percent
             )));
+        }
+        if !self.restrict_system_services
+            && (!self.macos_mach_lookup.is_empty() || !self.macos_sysctl_read.is_empty())
+        {
+            return Err(PolicyError::ValidationError(
+                "process.macos_mach_lookup and process.macos_sysctl_read require process.restrict_system_services: true"
+                    .into(),
+            ));
+        }
+        for name in &self.macos_mach_lookup {
+            if !is_mach_service_name(name) {
+                return Err(PolicyError::ValidationError(format!(
+                    "process.macos_mach_lookup entry '{name}' is not a Mach service name"
+                )));
+            }
+        }
+        for name in &self.macos_sysctl_read {
+            if !is_exact_sysctl_name(name) {
+                return Err(PolicyError::ValidationError(format!(
+                    "process.macos_sysctl_read entry '{name}' is not an exact sysctl name"
+                )));
+            }
         }
         Ok(())
     }
@@ -617,6 +708,14 @@ pub struct NetworkPolicy {
 
     #[serde(default)]
     pub policies: Vec<EndpointPolicy>,
+
+    /// Proxy mode on a backend that blocks bypass attempts but cannot record
+    /// them (Windows ProcessContainer). `best_effort` launches and warns that
+    /// no bypass audit trail is kept; `hard_requirement` refuses to launch.
+    /// Backends that record bypass attempts, or cannot block them, are not
+    /// affected.
+    #[serde(default)]
+    pub bypass_audit: Compatibility,
 }
 
 impl Default for NetworkPolicy {
@@ -624,6 +723,7 @@ impl Default for NetworkPolicy {
         Self {
             mode: default_network_mode(),
             policies: Vec::new(),
+            bypass_audit: Compatibility::default(),
         }
     }
 }
@@ -2020,5 +2120,66 @@ network:
 "#;
 
         assert_unknown_field_rejected("endpoint policy", yaml, "binaires");
+    }
+
+    #[test]
+    fn system_service_lists_require_the_restriction_flag() {
+        let yaml =
+            "version: 1\nname: test\nprocess:\n  macos_mach_lookup: [com.apple.SecurityServer]\n";
+        let err = Policy::from_yaml(yaml).unwrap_err();
+        assert!(err.to_string().contains("restrict_system_services"));
+
+        let yaml = "version: 1\nname: test\nprocess:\n  macos_sysctl_read: [kern.hostname]\n";
+        let err = Policy::from_yaml(yaml).unwrap_err();
+        assert!(err.to_string().contains("restrict_system_services"));
+    }
+
+    #[test]
+    fn system_service_names_reject_profile_metacharacters() {
+        let quoted = "version: 1\nname: test\nprocess:\n  restrict_system_services: true\n  macos_mach_lookup: ['bad\"name']\n";
+        let err = Policy::from_yaml(quoted).unwrap_err();
+        assert!(err.to_string().contains("Mach service name"), "{err}");
+
+        let prefix = "version: 1\nname: test\nprocess:\n  restrict_system_services: true\n  macos_sysctl_read: [kern.proc.]\n";
+        let err = Policy::from_yaml(prefix).unwrap_err();
+        assert!(err.to_string().contains("exact sysctl name"), "{err}");
+    }
+
+    #[test]
+    fn system_service_restriction_round_trips() {
+        let yaml = r#"
+version: 1
+name: test
+process:
+  restrict_system_services: true
+  macos_mach_lookup:
+    - com.apple.SecurityServer
+  macos_sysctl_read:
+    - kern.hostname
+"#;
+        let policy = Policy::from_yaml(yaml).unwrap();
+        assert!(policy.process.restrict_system_services);
+        assert_eq!(
+            policy.process.macos_mach_lookup,
+            vec!["com.apple.SecurityServer".to_string()]
+        );
+        assert_eq!(
+            policy.process.macos_sysctl_read,
+            vec!["kern.hostname".to_string()]
+        );
+        let encoded = serde_yaml::to_string(&policy).unwrap();
+        assert!(encoded.contains("restrict_system_services: true"));
+        assert!(encoded.contains("macos_mach_lookup"));
+
+        let default_encoded =
+            serde_yaml::to_string(&Policy::from_yaml("version: 1\nname: test\n").unwrap()).unwrap();
+        assert!(!default_encoded.contains("restrict_system_services"));
+        assert!(!default_encoded.contains("macos_"));
+    }
+
+    #[test]
+    fn removed_macos_section_is_rejected() {
+        let yaml = "version: 1\nname: test\nmacos:\n  restrict_system_services: true\n";
+        assert!(Policy::from_yaml(yaml).is_err());
     }
 }

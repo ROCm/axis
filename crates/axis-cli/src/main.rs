@@ -14,7 +14,7 @@ mod pty_bridge;
 #[command(name = "axis", about = "AXIS: Agent eXecution Isolation Substrate")]
 #[command(version)]
 struct Cli {
-    /// Path to axisd Unix socket.
+    /// axisd Unix socket path, or TCP address on Windows. `run` ignores it.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
@@ -111,8 +111,9 @@ enum Commands {
         tail: usize,
     },
 
-    /// Run a command in a new sandbox (auto-starts daemon).
-    /// Equivalent to: axis create + attach stdio + destroy on exit.
+    /// Run a command in a new sandbox and exit with its status.
+    /// The sandbox runs in this process with attached stdio; axisd is not
+    /// used.
     Run {
         /// Built-in policy name or path to a policy YAML file.
         #[arg(long, default_value = "minimal")]
@@ -639,6 +640,29 @@ async fn main() -> Result<()> {
                             policy.network.mode,
                             policy.network.policies.len(),
                         );
+                        if matches!(policy.network.mode, axis_core::policy::NetworkMode::Proxy) {
+                            println!(
+                                "  Bypass audit: {}",
+                                match policy.network.bypass_audit {
+                                    axis_core::policy::Compatibility::BestEffort => {
+                                        "best_effort (Windows ProcessContainer and rootless Linux MXC block bypass attempts but do not record them)"
+                                    }
+                                    axis_core::policy::Compatibility::HardRequirement => {
+                                        "hard_requirement (refuse backends that cannot record bypass attempts)"
+                                    }
+                                },
+                            );
+                        }
+                        if policy.process.windows_win32k {
+                            println!(
+                                "  Windows: process.windows_win32k on (the sandbox can make Win32k system calls)"
+                            );
+                        }
+                        if policy.filesystem.windows_enumerate_ancestors {
+                            println!(
+                                "  Windows: filesystem.windows_enumerate_ancestors on (file names, sizes and times below grant ancestors are visible)"
+                            );
+                        }
                         println!("  Inference: {} routes", policy.inference.routes.len());
                         if policy.gpu.enabled {
                             println!(
@@ -703,7 +727,7 @@ async fn main() -> Result<()> {
         },
 
         Commands::Run { policy, command } => {
-            if let Err(err) = run_command(&cli.socket, &policy, &command, is_interactive).await {
+            if let Err(err) = run_command(&policy, &command, is_interactive).await {
                 exit_with_axis_failure(&err);
             }
         }
@@ -743,177 +767,153 @@ fn exit_with_axis_failure(err: &anyhow::Error) -> ! {
     std::process::exit(AXIS_FAILURE_EXIT_CODE);
 }
 
-/// Runs `command` in a new sandbox and exits with its status. Returns only
-/// when AXIS fails, or after Ctrl+C.
-async fn run_command(
-    socket: &Option<PathBuf>,
-    policy: &str,
-    command: &[String],
-    is_interactive: bool,
-) -> Result<()> {
+/// Runs `command` in a new sandbox in this process and exits with its status.
+/// Returns only when AXIS fails. axisd is not involved; use `axis create` for a
+/// sandbox that axisd manages.
+async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> Result<()> {
     let policy_yaml = resolve_policy_yaml(std::path::Path::new(policy))?;
-
-    // Validate.
-    let parsed = axis_core::policy::Policy::from_yaml(&policy_yaml)?;
+    let policy = axis_core::policy::Policy::from_yaml(&policy_yaml)?;
+    if policy.gpu.enabled {
+        anyhow::bail!(
+            "policy '{}' sets gpu.enabled, but `axis run` does not start the HIP Remote GPU worker; use `axis create` with axisd instead",
+            policy.name
+        );
+    }
     if !is_interactive {
-        eprintln!("AXIS: sandbox '{}' starting...", parsed.name);
+        eprintln!("AXIS: sandbox '{}' starting...", policy.name);
     }
 
-    // Try to connect to existing daemon, or start one inline.
     let (cmd, args) = command.split_first().expect("command required");
+    let quiet = std::io::IsTerminal::is_terminal(&std::io::stdin());
 
-    let request = serde_json::json!({
-        "type": "create",
-        "policy_yaml": policy_yaml,
-        "command": cmd,
-        "args": args,
-        "env": [],
-    });
+    let sandbox_id = axis_core::types::SandboxId::new();
+    let workspace = std::env::current_dir()?;
+    let connect_attribution =
+        if axis_core::connect_attribution::policy_requires_connect_attribution(&policy) {
+            Some(axis_core::connect_attribution::ConnectAttributionStore::default())
+        } else {
+            None
+        };
+    let inference_endpoint = configured_standalone_inference_endpoint()?;
 
-    match send_ipc(socket, &request).await {
-        Ok(response) => {
-            if response["success"].as_bool() == Some(true) {
-                let id = response["data"]["sandbox_id"].as_str().unwrap_or("?");
-                eprintln!("AXIS: sandbox {id} running");
-                eprintln!("AXIS: press Ctrl+C to stop");
+    // Start an inline proxy if policy uses proxy mode.
+    let mut proxy_peer = None;
+    let proxy_addr = match standalone_proxy_config_for_sandbox(
+        sandbox_id,
+        &policy,
+        inference_endpoint,
+        connect_attribution.clone(),
+    ) {
+        Some(proxy_config) => {
+            let mut proxy = axis_proxy::proxy::AxisProxy::new(proxy_config)
+                .map_err(|e| anyhow::anyhow!("proxy: {e}"))?;
+            let addr = proxy
+                .bind()
+                .await
+                .map_err(|e| anyhow::anyhow!("proxy bind: {e}"))?;
+            proxy_peer = proxy.sandbox_process_peer();
+            if !quiet {
+                eprintln!("AXIS: proxy on {addr}");
+            }
+            tokio::spawn(async move {
+                if let Err(e) = proxy.run().await {
+                    eprintln!("AXIS: proxy exited: {e}");
+                }
+            });
+            Some(addr)
+        }
+        None => None,
+    };
+    let proxy_port = proxy_addr.map(|addr| addr.port()).unwrap_or(0);
 
-                // Wait for Ctrl+C, then destroy.
-                tokio::signal::ctrl_c().await.ok();
+    let mut env = collect_standalone_sandbox_env();
 
-                eprintln!("\nAXIS: shutting down sandbox {id}...");
-                let destroy_req = serde_json::json!({
-                    "type": "destroy",
-                    "sandbox_id": id,
-                });
-                let _ = send_ipc(socket, &destroy_req).await;
-                eprintln!("AXIS: done.");
-            } else {
-                let err = response["error"].as_str().unwrap_or("unknown");
-                anyhow::bail!("{err}");
+    // Auto-discover runtime directories (Node.js, Python) and
+    // append them to PATH so npm-installed agents and Python
+    // venvs work without users needing to configure PATH.
+    if cfg!(windows) {
+        let extra_dirs = discover_runtime_dirs();
+        if !extra_dirs.is_empty()
+            && let Some(path_entry) = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        {
+            for dir in &extra_dirs {
+                if !path_entry.1.to_lowercase().contains(&dir.to_lowercase()) {
+                    path_entry.1.push(';');
+                    path_entry.1.push_str(dir);
+                }
             }
         }
-        Err(_) => {
-            // Daemon not running — run sandbox directly (standalone mode).
-            let quiet = std::io::IsTerminal::is_terminal(&std::io::stdin());
-            if !quiet {
-                eprintln!("AXIS: daemon not running, using standalone mode");
-            }
+    }
 
-            let policy = axis_core::policy::Policy::from_yaml(&policy_yaml)?;
-            let sandbox_id = axis_core::types::SandboxId::new();
-            let workspace = std::env::current_dir()?;
-            let connect_attribution =
-                if axis_core::connect_attribution::policy_requires_connect_attribution(&policy) {
-                    Some(axis_core::connect_attribution::ConnectAttributionStore::default())
-                } else {
-                    None
-                };
-            let inference_endpoint = configured_standalone_inference_endpoint()?;
+    let timeout_sec = policy.process.timeout_sec;
+    let config = axis_sandbox::SandboxConfig {
+        id: sandbox_id,
+        policy,
+        command: cmd.to_string(),
+        args: args.to_vec(),
+        working_dir: Some(workspace.clone()),
+        workspace_dir: workspace,
+        env,
+        proxy_port,
+        proxy_addr,
+        connect_attribution,
+        capture_output: false,
+        interactive_terminal: quiet,
+        pty_bridge_helper: None,
+        timeout_sec,
+        backend_preflight: Default::default(),
+        startup_trace: None,
+    };
 
-            // Start an inline proxy if policy uses proxy mode.
-            let proxy_addr = match standalone_proxy_config_for_sandbox(
-                sandbox_id,
-                &policy,
-                inference_endpoint,
-                connect_attribution.clone(),
-            ) {
-                Some(proxy_config) => {
-                    let mut proxy = axis_proxy::proxy::AxisProxy::new(proxy_config)
-                        .map_err(|e| anyhow::anyhow!("proxy: {e}"))?;
-                    let addr = proxy
-                        .bind()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("proxy bind: {e}"))?;
-                    if !quiet {
-                        eprintln!("AXIS: proxy on {addr}");
-                    }
-                    tokio::spawn(async move {
-                        let _ = proxy.run().await;
-                    });
-                    Some(addr)
-                }
-                None => None,
-            };
-            let proxy_port = proxy_addr.map(|addr| addr.port()).unwrap_or(0);
+    // Registered before the create, which already makes the tmpdir on some
+    // backends, so a SIGTERM or, outside a terminal, a Ctrl+C from then on
+    // stops the sandbox instead of ending AXIS without its cleanup.
+    let terminated = terminate_signal()?;
+    let interrupted = interrupt_signal(!quiet)?;
+    let mut sandbox = axis_sandbox::Sandbox::create(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    sandbox.start().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let (Some(peer), Some(pid)) = (proxy_peer, sandbox.pid) {
+        peer.set_root(pid);
+    }
 
-            let mut env = collect_standalone_sandbox_env();
+    if !quiet {
+        eprintln!(
+            "AXIS: sandbox running (pid={}), Ctrl+C to stop",
+            sandbox.pid.unwrap_or(0)
+        );
+    }
 
-            // Auto-discover runtime directories (Node.js, Python) and
-            // append them to PATH so npm-installed agents and Python
-            // venvs work without users needing to configure PATH.
-            if cfg!(windows) {
-                let extra_dirs = discover_runtime_dirs();
-                if !extra_dirs.is_empty()
-                    && let Some(path_entry) =
-                        env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-                {
-                    for dir in &extra_dirs {
-                        if !path_entry.1.to_lowercase().contains(&dir.to_lowercase()) {
-                            path_entry.1.push(';');
-                            path_entry.1.push_str(dir);
-                        }
-                    }
-                }
-            }
-
-            let timeout_sec = policy.process.timeout_sec;
-            let config = axis_sandbox::SandboxConfig {
-                id: sandbox_id,
-                policy,
-                command: cmd.to_string(),
-                args: args.to_vec(),
-                working_dir: Some(workspace.clone()),
-                workspace_dir: workspace,
-                env,
-                proxy_port,
-                proxy_addr,
-                connect_attribution,
-                capture_output: false,
-                interactive_terminal: quiet,
-                pty_bridge_helper: None,
-                timeout_sec,
-                backend_preflight: Default::default(),
-                startup_trace: None,
-            };
-
-            let mut sandbox =
-                axis_sandbox::Sandbox::create(config).map_err(|e| anyhow::anyhow!("{e}"))?;
-            sandbox.start().map_err(|e| anyhow::anyhow!("{e}"))?;
-
-            if !quiet {
-                eprintln!(
-                    "AXIS: sandbox running (pid={}), Ctrl+C to stop",
-                    sandbox.pid.unwrap_or(0)
-                );
-            }
-
-            if quiet {
-                // Interactive mode: just wait for the child to exit.
-                // Don't install a Ctrl+C handler, because it steals the
-                // TTY from the child process and breaks TUI apps like
-                // Claude Code (setRawMode fails).
-                let code = wait_for_interactive_standalone_sandbox(&mut sandbox).await?;
+    if quiet {
+        // Interactive mode: just wait for the child to exit.
+        // Don't install a Ctrl+C handler, because it steals the
+        // TTY from the child process and breaks TUI apps like
+        // Claude Code (setRawMode fails).
+        let code = wait_for_interactive_standalone_sandbox(&mut sandbox, terminated).await?;
+        sandbox.destroy().ok();
+        std::process::exit(code);
+    } else {
+        // Non-interactive: wait for the process, Ctrl+C or SIGTERM. destroy()
+        // MUST run after the wait too: wait() only kills the local frontend
+        // (e.g. on timeout), so without an explicit destroy() the backend's
+        // VM/DomU would be orphaned. A caller's timeout sends SIGTERM:
+        // destroy() then stops the command and removes the sandbox's tmpdir,
+        // which the next run in this workspace needs gone.
+        tokio::select! {
+            code = sandbox.wait() => {
+                let code = code.map_err(|e| anyhow::anyhow!("{e}"))?;
                 sandbox.destroy().ok();
                 std::process::exit(code);
-            } else {
-                // Non-interactive: wait for process or Ctrl+C. destroy()
-                // MUST run after the wait too: wait() only kills the local
-                // frontend (e.g. on timeout), so without an explicit
-                // destroy() the backend's VM/DomU would be orphaned.
-                tokio::select! {
-                    code = sandbox.wait() => {
-                        let code = code.map_err(|e| anyhow::anyhow!("{e}"))?;
-                        sandbox.destroy().ok();
-                        std::process::exit(code);
-                    }
-                    _ = tokio::signal::ctrl_c() => {
-                        sandbox.destroy().map_err(|e| anyhow::anyhow!("{e}"))?;
-                    }
-                }
+            }
+            () = interrupted => {
+                sandbox.destroy().map_err(|e| anyhow::anyhow!("{e}"))?;
+                std::process::exit(INTERRUPTED_EXIT_CODE);
+            }
+            () = terminated => {
+                sandbox.destroy().map_err(|e| anyhow::anyhow!("{e}"))?;
+                std::process::exit(TERMINATED_EXIT_CODE);
             }
         }
     }
-    Ok(())
 }
 
 /// Runs `command` in an existing daemon sandbox and exits with its status.
@@ -961,25 +961,72 @@ fn resolve_policy_yaml(policy: &std::path::Path) -> anyhow::Result<String> {
     Ok(yaml.to_string())
 }
 
-#[cfg(unix)]
 async fn wait_for_interactive_standalone_sandbox(
     sandbox: &mut axis_sandbox::Sandbox,
+    terminated: impl std::future::Future<Output = ()>,
 ) -> Result<i32> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         code = sandbox.wait() => Ok(code.map_err(|e| anyhow::anyhow!("{e}"))?),
-        _ = terminate.recv() => {
+        () = terminated => {
             sandbox.destroy().map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(128 + libc::SIGTERM)
+            Ok(TERMINATED_EXIT_CODE)
         }
     }
 }
 
+/// The status `axis run` exits with when Ctrl+C stopped its sandbox.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
+
+/// The status `axis run` exits with when SIGTERM stopped its sandbox.
+#[cfg(unix)]
+const TERMINATED_EXIT_CODE: i32 = 128 + libc::SIGTERM;
 #[cfg(not(unix))]
-async fn wait_for_interactive_standalone_sandbox(
-    sandbox: &mut axis_sandbox::Sandbox,
-) -> Result<i32> {
-    sandbox.wait().await.map_err(|e| anyhow::anyhow!("{e}"))
+const TERMINATED_EXIT_CODE: i32 = 1;
+
+/// Settles when this process gets SIGTERM, from the call on; never where
+/// there is no SIGTERM.
+#[cfg(unix)]
+fn terminate_signal() -> Result<impl std::future::Future<Output = ()>> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        terminate.recv().await;
+    })
+}
+
+#[cfg(not(unix))]
+fn terminate_signal() -> Result<impl std::future::Future<Output = ()>> {
+    Ok(std::future::pending())
+}
+
+/// Settles on Ctrl+C, from the call on. When `handle` is false no handler is
+/// installed, so Ctrl+C keeps its default effect, and this never settles.
+#[cfg(unix)]
+fn interrupt_signal(handle: bool) -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = handle
+        .then(|| signal(SignalKind::interrupt()))
+        .transpose()?;
+    Ok(async move {
+        match interrupt.as_mut() {
+            Some(interrupt) => {
+                interrupt.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn interrupt_signal(handle: bool) -> Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = handle.then(tokio::signal::windows::ctrl_c).transpose()?;
+    Ok(async move {
+        match interrupt.as_mut() {
+            Some(interrupt) => {
+                interrupt.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    })
 }
 
 /// Git-style subcommand extension.
@@ -1251,16 +1298,7 @@ fn proxy_bind_addr_for_sandbox(
     proxy_port: u16,
     policy: &axis_core::policy::Policy,
 ) -> std::net::SocketAddr {
-    #[cfg(target_os = "linux")]
-    {
-        if matches!(policy.network.mode, axis_core::policy::NetworkMode::Proxy) {
-            return axis_sandbox::linux::netns::proxy_bind_addr(id, proxy_port);
-        }
-    }
-
-    let _ = id;
-    let _ = policy;
-    format!("127.0.0.1:{proxy_port}").parse().unwrap()
+    axis_sandbox::proxy_bind_addr(id, policy, proxy_port)
 }
 
 fn standalone_proxy_config_for_sandbox(
@@ -1282,6 +1320,7 @@ fn standalone_proxy_config_for_sandbox(
         connect_attribution,
         enable_identity_diagnostics: false,
         timing_tx: None,
+        unauthenticated_loopback: false,
     })
 }
 
@@ -1418,14 +1457,14 @@ mod tests {
                 if matches!(mode, NetworkMode::Proxy) {
                     #[cfg(target_os = "linux")]
                     {
-                        assert_eq!(
-                            bind_addr,
-                            axis_sandbox::linux::netns::proxy_bind_addr(id, 0),
+                        // Loopback is the rootless MXC path, which the
+                        // native backend never takes.
+                        let strict = axis_sandbox::linux::netns::proxy_bind_addr(id, 0);
+                        assert!(
+                            bind_addr == strict
+                                || (bind_addr == loopback
+                                    && provider != RuntimeProvider::AxisNative),
                             "provider {provider:?} must use strict Linux proxy addressing"
-                        );
-                        assert_ne!(
-                            bind_addr, loopback,
-                            "provider {provider:?} must not weaken Linux proxy isolation"
                         );
                     }
 
@@ -1436,6 +1475,10 @@ mod tests {
                     );
 
                     let config = proxy_config.expect("proxy mode should plan an inline proxy");
+                    assert!(
+                        !config.unauthenticated_loopback,
+                        "provider {provider:?} must not weaken Linux proxy isolation"
+                    );
                     assert_eq!(config.sandbox_id, id);
                     assert_eq!(config.bind_addr, bind_addr);
                     assert!(config.enable_leak_detection);
@@ -1501,6 +1544,7 @@ mod tests {
             filesystem: FilesystemPolicy::default(),
             process: ProcessPolicy::default(),
             network: NetworkPolicy {
+                bypass_audit: Default::default(),
                 mode: network_mode,
                 policies: Vec::new(),
             },

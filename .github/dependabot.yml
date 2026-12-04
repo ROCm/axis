@@ -1,4 +1,15 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+#
+# Dependabot version updates. See
+# https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
+#
+# `labels` replaces Dependabot's default labels, which add a language label
+# (`rust`, `javascript`, ...) next to `dependencies`. The PR labels workflow adds
+# the area label.
+
 version: 2
+
 updates:
   - package-ecosystem: cargo
     directory: /
@@ -7,6 +18,7 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
     groups:
       rust-dependencies:
         patterns:
@@ -19,6 +31,11 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
+    # vite-plugin-solid only supports solid-js 1.x.
+    ignore:
+      - dependency-name: solid-js
+        update-types: ["version-update:semver-major"]
     groups:
       gui-dependencies:
         patterns:
@@ -31,6 +48,7 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
     groups:
       linux-gui-dependencies:
         patterns:
@@ -43,6 +61,7 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
     groups:
       windows-gui-dependencies:
         patterns:
@@ -55,24 +74,39 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
     groups:
       security-tools:
         patterns:
           - "*"
 
   - package-ecosystem: github-actions
+    # "/" covers .github/workflows; composite actions keep their own `uses:`
+    # pins, so .github/actions has to be listed separately to get bumped.
     directories:
       - "/"
       - "/.github/actions/*"
     schedule:
-      interval: weekly
+      interval: daily
+    # Wait a week before adopting newly released action versions.
+    # ROCm security actions are excluded from the cooldown.
     cooldown:
       default-days: 7
+      exclude:
+        - "ROCm/rocm-security-gh*"
+
     open-pull-requests-limit: 5
+    labels: [dependencies]
+
     commit-message:
       prefix: "chore"
       include: "scope"
+
     groups:
-      workflow-actions:
+      rocm-security-gh:
+        patterns:
+          - "ROCm/rocm-security-gh*"
+
+      github-actions:
         patterns:
           - "*"

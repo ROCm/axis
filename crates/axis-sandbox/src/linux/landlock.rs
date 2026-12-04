@@ -247,6 +247,174 @@ pub(crate) fn policy_uses_tmpdir(policy: &FilesystemPolicy) -> bool {
         .any(|path| path.contains(TMPDIR_PLACEHOLDER))
 }
 
+/// One sandbox's hold on its workspace's `{tmpdir}`, from before the tmpdir
+/// is created until after it is removed: an exclusive `flock` on the
+/// workspace directory, which the kernel releases when the AXIS process that
+/// holds it ends, however it ends. The descriptor is close-on-exec, so the
+/// sandboxed command never holds it.
+#[derive(Debug)]
+pub(crate) struct TmpdirClaim {
+    _lock: Option<std::fs::File>,
+}
+
+/// Takes the workspace's tmpdir for one sandbox. Another sandbox holding it
+/// fails the launch. A tmpdir already there while this holds it was left by a
+/// sandbox whose AXIS ended without removing it (killed), and every later
+/// launch would fail on it, so it is removed when it is a directory, not a
+/// link, owned by the uid the sandbox's tmpdir is created for: `identity`'s
+/// for `run_as_user`, otherwise this process's. Anything else there is left,
+/// and the exclusive create still refuses it.
+///
+/// With `identity` the workspace is opened without following a symlink in any
+/// component, as the `run_as_user` setup requires, so a workspace it would
+/// refuse is refused before anything is removed. Everything after the open
+/// goes through that descriptor: the lock, the filesystem check, and the
+/// removal, which follows no symlink.
+///
+/// On a filesystem without `flock` no launch there can hold the claim, so
+/// none removes anything; any other locking error fails the launch, since a
+/// later launch that does get the lock could remove this one's tmpdir.
+pub(crate) fn claim_tmpdir(
+    workspace: &Path,
+    identity: Option<&super::identity::ResolvedIdentity>,
+) -> Result<TmpdirClaim, String> {
+    match identity {
+        Some(identity) => claim_tmpdir_for(workspace, identity.uid, true),
+        None => claim_tmpdir_for(workspace, unsafe { libc::geteuid() }, false),
+    }
+}
+
+fn claim_tmpdir_for(
+    workspace: &Path,
+    owner: libc::uid_t,
+    refuse_symlinks: bool,
+) -> Result<TmpdirClaim, String> {
+    use std::os::unix::io::AsRawFd;
+
+    let tmpdir = sandbox_tmpdir(workspace);
+    let dir = if refuse_symlinks {
+        super::identity::open_directory_no_symlinks(workspace)
+    } else {
+        std::fs::File::open(workspace).map_err(|e| e.to_string())
+    }
+    .map_err(|e| {
+        format!(
+            "cannot open workspace {} to lock its tmpdir: {e}",
+            workspace.display()
+        )
+    })?;
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => {
+                return Err(format!(
+                    "cannot create exclusive tmpdir {}: another sandbox in this workspace holds it",
+                    tmpdir.display()
+                ));
+            }
+            Some(libc::EOPNOTSUPP | libc::EINVAL) => {
+                tracing::debug!(
+                    "workspace {} does not support flock ({error}); a tmpdir left there is not removed",
+                    workspace.display()
+                );
+                return Ok(TmpdirClaim { _lock: None });
+            }
+            _ => {
+                return Err(format!(
+                    "cannot lock workspace {} for its tmpdir: {error}",
+                    workspace.display()
+                ));
+            }
+        }
+    }
+    remove_leftover_tmpdir(&dir, &tmpdir, owner, filesystem_magic(&dir));
+    Ok(TmpdirClaim { _lock: Some(dir) })
+}
+
+/// Filesystems where a lock may be local to one host: another host that
+/// mounts the same workspace can hold the tmpdir without this host seeing its
+/// lock, so a tmpdir found there may be live and is left in place.
+const NETWORK_FILESYSTEM_MAGIC: &[u32] = &[
+    0x0000_6969, // NFS
+    0x0000_517b, // SMB
+    0xfe53_4d42, // SMB2
+    0xff53_4d42, // CIFS
+    0x6573_5546, // FUSE, such as sshfs
+    0x0102_1997, // 9P
+    0x00c3_6400, // Ceph
+    0x5346_414f, // AFS
+    0x6b41_4653, // kAFS
+    0x7375_7245, // Coda
+    0x0bd0_0bd0, // Lustre
+];
+
+fn filesystem_magic(dir: &std::fs::File) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // Filesystem magic numbers are 32-bit; f_type is wider on some targets.
+    Some(unsafe { stat.assume_init() }.f_type as u32)
+}
+
+/// Removes a leftover tmpdir in the locked workspace `dir`. `tmpdir` names it
+/// for messages only; every lookup is relative to `dir` and follows no link.
+fn remove_leftover_tmpdir(
+    dir: &std::fs::File,
+    tmpdir: &Path,
+    owner: libc::uid_t,
+    filesystem: Option<u32>,
+) {
+    use std::os::unix::io::AsRawFd;
+
+    let name = std::ffi::CString::new(SANDBOX_TMPDIR_NAME).expect("static tmpdir name has no NUL");
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return;
+    }
+    let stat = unsafe { stat.assume_init() };
+    match filesystem {
+        Some(magic) if !NETWORK_FILESYSTEM_MAGIC.contains(&magic) => {}
+        _ => {
+            tracing::warn!(
+                "tmpdir {} is on a network or unknown filesystem, where another host may be using it; it is not removed",
+                tmpdir.display()
+            );
+            return;
+        }
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR || stat.st_uid != owner {
+        tracing::warn!(
+            "tmpdir {} is not a directory owned by uid {owner}; it is not removed",
+            tmpdir.display()
+        );
+        return;
+    }
+    // The magic link resolves to the locked directory itself, not to the
+    // workspace path, and remove_dir_all neither follows nor descends into
+    // a symlink below it.
+    let anchored = Path::new("/proc/self/fd")
+        .join(dir.as_raw_fd().to_string())
+        .join(SANDBOX_TMPDIR_NAME);
+    match std::fs::remove_dir_all(&anchored) {
+        Ok(()) => tracing::warn!(
+            "removed tmpdir {} left by a sandbox that did not stop cleanly",
+            tmpdir.display()
+        ),
+        Err(e) => tracing::warn!("cannot remove leftover tmpdir {}: {e}", tmpdir.display()),
+    }
+}
+
 pub(crate) fn create_tmpdir(workspace: &Path) -> Result<(), String> {
     let tmpdir = sandbox_tmpdir(workspace);
     let mut builder = std::fs::DirBuilder::new();
@@ -1165,6 +1333,167 @@ mod tests {
     }
 
     #[test]
+    fn links_and_fchdir_cannot_reach_read_only_or_denied_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        if !contract_landlock_available() {
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let read_only = tempfile::tempdir().unwrap();
+        let denied = tempfile::tempdir().unwrap();
+        let read_only_file = read_only.path().join("config");
+        let denied_file = denied.path().join("key");
+        std::fs::write(&read_only_file, "config").unwrap();
+        std::fs::write(&denied_file, "secret").unwrap();
+        let policy = FilesystemPolicy {
+            read_only: vec![read_only.path().to_string_lossy().into_owned()],
+            deny: vec![denied.path().to_string_lossy().into_owned()],
+            compatibility: Compatibility::BestEffort,
+            ..Default::default()
+        };
+        let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        let read_only_file_c = c_path(&read_only_file);
+        let denied_file_c = c_path(&denied_file);
+        let denied_dir_c = c_path(denied.path());
+        let links: Vec<PathBuf> = (0..5)
+            .map(|i| workspace.path().join(format!("link{i}")))
+            .collect();
+        let links_c: Vec<CString> = links.iter().map(|path| c_path(path)).collect();
+
+        // Before Linux 6.10 the kernel itself refuses an unprivileged
+        // `AT_EMPTY_PATH` link with `ENOENT`, so those probes would test nothing.
+        let source = std::fs::File::create(workspace.path().join("source")).unwrap();
+        let source_link_c = c_path(&workspace.path().join("source-link"));
+        let empty_path_links = unsafe {
+            libc::linkat(
+                source.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                source_link_c.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        } == 0;
+        if !empty_path_links {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ENOENT),
+                "AT_EMPTY_PATH link inside the workspace failed: {err}"
+            );
+            eprintln!(
+                "kernel refuses unprivileged AT_EMPTY_PATH links (AT_EMPTY_PATH probes skipped)"
+            );
+        }
+
+        const ALL_REFUSED: i32 = 0;
+        const SETUP_FAILED: i32 = 1;
+        const OPEN_OR_FCHDIR_FAILED: i32 = 2;
+        const UNEXPECTED_ERRNO: i32 = 3;
+        const READ_ONLY_HARD_LINK: i32 = 4;
+        const DENIED_EMPTY_PATH_LINK: i32 = 5;
+        const DENIED_PROC_FD_LINK: i32 = 6;
+        const DENIED_FCHDIR_OPEN: i32 = 7;
+
+        /// Exits with `bypass` if the call succeeded, or with `UNEXPECTED_ERRNO`
+        /// unless it failed the way Landlock refuses it.
+        fn expect_refused(succeeded: bool, bypass: i32) {
+            if succeeded {
+                unsafe { libc::_exit(bypass) }
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if !matches!(errno, Some(libc::EXDEV | libc::EACCES)) {
+                unsafe { libc::_exit(UNEXPECTED_ERRNO) }
+            }
+        }
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                    || apply_landlock(&policy, workspace.path()).is_err()
+                {
+                    libc::_exit(SETUP_FAILED);
+                }
+                expect_refused(
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        read_only_file_c.as_ptr(),
+                        libc::AT_FDCWD,
+                        links_c[0].as_ptr(),
+                        0,
+                    ) == 0,
+                    READ_ONLY_HARD_LINK,
+                );
+                for (flags, links) in [
+                    (libc::O_PATH, &links_c[1..3]),
+                    (libc::O_ACCMODE, &links_c[3..5]),
+                ] {
+                    let fd = libc::open(denied_file_c.as_ptr(), flags | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        libc::_exit(OPEN_OR_FCHDIR_FAILED);
+                    }
+                    if empty_path_links {
+                        expect_refused(
+                            libc::linkat(
+                                fd,
+                                c"".as_ptr(),
+                                libc::AT_FDCWD,
+                                links[0].as_ptr(),
+                                libc::AT_EMPTY_PATH,
+                            ) == 0,
+                            DENIED_EMPTY_PATH_LINK,
+                        );
+                    }
+                    let mut proc_fd_path = [0u8; 32];
+                    expect_refused(
+                        libc::linkat(
+                            libc::AT_FDCWD,
+                            super::super::proc_self_fd_path(fd, &mut proc_fd_path),
+                            libc::AT_FDCWD,
+                            links[1].as_ptr(),
+                            libc::AT_SYMLINK_FOLLOW,
+                        ) == 0,
+                        DENIED_PROC_FD_LINK,
+                    );
+                }
+                let dir = libc::open(
+                    denied_dir_c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                );
+                if dir < 0 || libc::fchdir(dir) != 0 {
+                    libc::_exit(OPEN_OR_FCHDIR_FAILED);
+                }
+                expect_refused(
+                    libc::open(c"key".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) >= 0,
+                    DENIED_FCHDIR_OPEN,
+                );
+                libc::_exit(ALL_REFUSED);
+            }
+        }
+        let code = wait_child_code(pid);
+        assert_ne!(code, SETUP_FAILED, "Landlock setup failed in the child");
+        assert_ne!(
+            code, OPEN_OR_FCHDIR_FAILED,
+            "opening or entering a denied path failed, so the probes did not run"
+        );
+        assert_ne!(
+            code, UNEXPECTED_ERRNO,
+            "a probe failed with an errno other than EXDEV or EACCES"
+        );
+        assert_eq!(
+            code, ALL_REFUSED,
+            "a link or fchdir reached a read_only or denied file (probe {code})"
+        );
+        for link in &links {
+            assert!(!link.exists(), "{} must not exist", link.display());
+        }
+    }
+
+    #[test]
     fn abstract_unix_scope_only_denies_host_abstract_connect() {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -1577,6 +1906,149 @@ mod tests {
         let err = create_tmpdir(dir.path()).unwrap_err();
 
         assert!(err.contains("cannot create exclusive tmpdir"));
+    }
+
+    #[test]
+    fn claim_tmpdir_removes_a_leftover_only_while_no_other_sandbox_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = sandbox_tmpdir(dir.path());
+
+        let held = claim_tmpdir(dir.path(), None).unwrap();
+        create_tmpdir(dir.path()).unwrap();
+        std::fs::write(tmpdir.join("scratch"), b"scratch").unwrap();
+        let err = claim_tmpdir(dir.path(), None).unwrap_err();
+        assert!(
+            err.contains("another sandbox in this workspace holds it"),
+            "{err}"
+        );
+        assert!(tmpdir.join("scratch").exists());
+
+        // The holder ended without removing it, as a killed AXIS does.
+        drop(held);
+        let _claim = reclaim_tmpdir(dir.path(), unsafe { libc::geteuid() }, false).unwrap();
+        assert!(!tmpdir.exists());
+        create_tmpdir(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn claim_tmpdir_leaves_a_link_or_another_owners_directory_for_the_create_to_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"keep").unwrap();
+        let tmpdir = sandbox_tmpdir(dir.path());
+        let owner = unsafe { libc::geteuid() };
+
+        std::os::unix::fs::symlink(outside.path(), &tmpdir).unwrap();
+        let claim = claim_tmpdir(dir.path(), None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&tmpdir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.path().join("keep").exists());
+        assert!(
+            create_tmpdir(dir.path())
+                .unwrap_err()
+                .contains("cannot create exclusive tmpdir")
+        );
+        drop(claim);
+
+        std::fs::remove_file(&tmpdir).unwrap();
+        std::fs::create_dir(&tmpdir).unwrap();
+        let _claim = reclaim_tmpdir(dir.path(), owner.wrapping_add(1), false).unwrap();
+        assert!(tmpdir.is_dir());
+        assert!(
+            create_tmpdir(dir.path())
+                .unwrap_err()
+                .contains("cannot create exclusive tmpdir")
+        );
+    }
+
+    #[test]
+    fn claim_tmpdir_removes_nothing_below_a_link_inside_the_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"keep").unwrap();
+        let tmpdir = sandbox_tmpdir(dir.path());
+        std::fs::create_dir(&tmpdir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmpdir.join("link")).unwrap();
+
+        let _claim = claim_tmpdir(dir.path(), None).unwrap();
+        assert!(!tmpdir.exists());
+        assert!(outside.path().join("keep").exists());
+    }
+
+    #[test]
+    fn claim_tmpdir_for_run_as_user_refuses_a_linked_workspace_before_removing_anything() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        let link = parent.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let leftover = sandbox_tmpdir(&real);
+        std::fs::create_dir(&leftover).unwrap();
+
+        let err = claim_tmpdir_for(&link, unsafe { libc::geteuid() }, true).unwrap_err();
+        assert!(err.contains("cannot open workspace"), "{err}");
+        assert!(leftover.is_dir());
+        // Without run_as_user a linked workspace is still the workspace.
+        let _claim = claim_tmpdir(&link, None).unwrap();
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn claim_tmpdir_leaves_a_leftover_on_a_network_or_unknown_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = sandbox_tmpdir(dir.path());
+        std::fs::create_dir(&tmpdir).unwrap();
+        let workspace = std::fs::File::open(dir.path()).unwrap();
+        let owner = unsafe { libc::geteuid() };
+
+        for filesystem in [Some(0x6969), Some(0xff53_4d42), Some(0x6573_5546), None] {
+            remove_leftover_tmpdir(&workspace, &tmpdir, owner, filesystem);
+            assert!(tmpdir.is_dir(), "{filesystem:?}");
+        }
+        remove_leftover_tmpdir(&workspace, &tmpdir, owner, Some(0x0102_1994)); // tmpfs
+        assert!(!tmpdir.exists());
+    }
+
+    #[test]
+    fn claim_tmpdir_is_free_once_only_a_spawned_command_has_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        for identity in [false, true] {
+            let claim = reclaim_tmpdir(dir.path(), unsafe { libc::geteuid() }, identity).unwrap();
+            let mut command = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            drop(claim);
+            // Only an inherited lock descriptor could keep the workspace locked
+            // past the retry deadline.
+            let reclaimed = reclaim_tmpdir(dir.path(), unsafe { libc::geteuid() }, false);
+            let _ = command.kill();
+            let _ = command.wait();
+            assert!(reclaimed.is_ok(), "{identity}: {reclaimed:?}");
+        }
+    }
+
+    /// Takes a claim on a workspace whose earlier claim this test dropped.
+    /// Tests share one process, so a command another test forks while that
+    /// claim was held keeps its lock until the command's exec closes the
+    /// descriptor. Retrying briefly rides that out.
+    fn reclaim_tmpdir(
+        workspace: &Path,
+        owner: libc::uid_t,
+        refuse_symlinks: bool,
+    ) -> Result<TmpdirClaim, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let reclaimed = claim_tmpdir_for(workspace, owner, refuse_symlinks);
+            if reclaimed.is_ok() || std::time::Instant::now() >= deadline {
+                return reclaimed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
