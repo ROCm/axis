@@ -187,6 +187,11 @@ const WHITELIST: &[(u32, &str)] = &[
     (204, "sched_getaffinity"),
     (217, "getdents64"),
     (218, "set_tid_address"),
+    // The kernel resumes a timed futex, nanosleep or poll wait through
+    // restart_syscall when the process is stopped and continued, as with
+    // Ctrl-Z and fg. Denying it makes the wait fail with EPERM, and glibc
+    // aborts with "The futex facility returned an unexpected error code".
+    (219, "restart_syscall"),
     (228, "clock_gettime"),
     (229, "clock_getres"),
     (230, "clock_nanosleep"),
@@ -1057,6 +1062,7 @@ mod tests {
         assert!(nrs.contains(&56), "clone missing");
         assert!(nrs.contains(&299), "recvmmsg missing");
         assert!(nrs.contains(&307), "sendmmsg missing");
+        assert!(nrs.contains(&219), "restart_syscall missing");
         assert!(
             nrs.contains(&SYS_SET_ROBUST_LIST),
             "set_robust_list missing"
@@ -2285,6 +2291,73 @@ mod tests {
             ),
             PROBE_ALLOWED,
             "sendmmsg must pass the default whitelist (glibc dual-stack DNS)"
+        );
+    }
+
+    #[test]
+    fn runtime_sleep_resumes_after_stop_and_continue() {
+        // The kernel resumes a stopped and continued sleep through
+        // restart_syscall; denying it makes the sleep fail with EPERM.
+        let filter =
+            prepare_seccomp_with_options(&ProcessPolicy::default(), SeccompOptions::default())
+                .expect("test policy should prepare");
+        let mut ready = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                // Other tests hold locks this process must not keep.
+                super::super::close_inherited_fds_except(ready[1]);
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                    libc::_exit(PROBE_NO_NEW_PRIVS_FAILED);
+                }
+            }
+            if filter.apply_current_process().is_err() {
+                unsafe { libc::_exit(PROBE_SECCOMP_SETUP_FAILED) };
+            }
+            let request = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 300_000_000,
+            };
+            let ret = unsafe {
+                libc::write(ready[1], b"r".as_ptr().cast(), 1);
+                libc::syscall(
+                    libc::SYS_clock_nanosleep,
+                    libc::CLOCK_MONOTONIC,
+                    0,
+                    &request,
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+            let code = match ret {
+                0 => PROBE_ALLOWED,
+                _ if current_errno() == libc::EPERM => PROBE_DENIED,
+                _ => PROBE_UNEXPECTED_ERRNO,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        unsafe {
+            libc::close(ready[1]);
+            let mut byte = 0u8;
+            assert_eq!(libc::read(ready[0], (&mut byte as *mut u8).cast(), 1), 1);
+            libc::close(ready[0]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::kill(pid, libc::SIGSTOP);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            libc::kill(pid, libc::SIGCONT);
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "sleep probe was killed");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            PROBE_ALLOWED,
+            "a stopped and continued sleep must finish under the default filter"
         );
     }
 
