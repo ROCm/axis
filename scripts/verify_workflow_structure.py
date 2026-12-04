@@ -22,11 +22,11 @@ import yaml
 ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 PATHS_FILTER_ACTION = "dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d"
-NODE_ACTION = "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020"
+NODE_ACTION = "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1"
 RUST_ACTION = "dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30"
-GO_ACTION = "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e"
-PYTHON_ACTION = "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
-ZIZMOR_ACTION = "zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482"
+GO_ACTION = "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
+PYTHON_ACTION = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+ZIZMOR_ACTION = "zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1"
 GUI_WORKFLOW = "./.github/workflows/gui-release.yml"
 SBOM_COMMAND = [
     "scripts/generate_release_sboms.sh",
@@ -125,28 +125,28 @@ EXACT_RELEASE_JOB_DIGESTS = {
     "identity": "6a0829b6d0fca5d53cbc17051cb8e095cec10af735aa5fe7ecfc5b4087ba063a",
     "gate": "6c2c7b11eefc3f57f2e94c391ad7bbba235c46cc3944ad06fec7a9f245fa41ad",
     "gui": "385abeea4a0aac4cb93b8fc4f50c08bdf89d6949b9a217c2c000efa04bc3eaeb",
-    "build": "91b352eeb4188edd6d50e5fbc4522da33f95e8b8ae97209a1416f6a5942531d8",
-    "package-linux": "33f8038e28b58b653147510eac3f2a284c73c98abef13bbc6d628690278e91c4",
-    "sbom": "6bd541ff08680a29119a5088b8d29d18d843d701bba7d2e1cb0f83f4877460c1",
-    "checksums": "fc4e16e505ca0b1615f92184a47701a1fee165c9c84faa89c18fd4c68c424244",
-    "attest": "a876a0a1bbe51786225ca92559e37c20a63877df06cb86742b64849e005b98cb",
-    "release": "8a2efb3f938170ded7d45cd24c86dbaeb3f34acf5117bb2d07ac039bf9ae0a59",
+    "build": "f66f409fc284f8afae8f0c59cf72aff6c6573ec5131dfa8157ba7b902c97dfdd",
+    "package-linux": "1a0bfafe4f5fb9779bc36779de977a30c4c60eb0b09d41eaf13e7faefd601ce2",
+    "sbom": "7a4caceb966b79273f3a141c3d12d72b28b3faaecaa08c95b29526a47832349b",
+    "checksums": "8aef7e87b1e9d9ff6b748ba58839f9ca22d590ac409796d1c9f49bb364817f31",
+    "attest": "424f8ee17b426ffa78ff81753a7197e9430c0376e500859bab504610efec75df",
+    "release": "5da50aa50e90ad006c39c8f76da56a6e9e5853a62a026b9ec48961517406705a",
 }
 EXACT_NIGHTLY_JOB_DIGESTS = {
     "source": "396c0c9226914fc2d6d77d0abc0962b816b24fdb585f970ecd485b1d536e8443",
     "gate": "ccc3041871c557de8f4d4dda8f22e76b93948bd6f2aec6d7d623a4637292fc12",
     "gui": "d2e806ebd8d87b3d84ea52d7d7b8f171117bc344abfd76e0e77c7f46e1e2e740",
-    "build": "6965d2ae87fea5715885fc4e3a3fdb8f6d3486e2b1331e6a2758314153daa4a1",
-    "sbom": "10e8e7caa4982974d3bacfc5fb6a0561459f3f6049849089724b18cbacf92680",
-    "checksums": "a49bf91fc21806960ce8e444c4e5ea615798c8f4f518f94c1e7765113e808a63",
-    "attest": "a3817a26b1b2d37b42d5987e5d446822f862a3f1c98988e6811188b0a721c291",
-    "publish": "4b0c9a039f0d55452ff4ce3bd73ed0a033cb76397d031b78fbd4ae485f1a687c",
+    "build": "d691156decbb39786b35cddbb05e7c15f01ef8240846b24caff64fe61f825c76",
+    "sbom": "492b0ff644bd4799fc2d800c4bd339dcc0e6ae5334d905fbd14db6df17eac7e5",
+    "checksums": "64725c08f53d0ac1735cfdb9f1a06bb9c37dabf0eaf81e887c088d936e19966b",
+    "attest": "fed8a25042f0ce175b25f9272b90a2e11dd41d23f4e73d9d2b369b6a03f10a12",
+    "publish": "8ad1f2ac583a1341d845b360726c7d45e24903fb06d0dbfc635c205046bf3c41",
 }
 EXACT_GUI_JOB_DIGESTS = {
-    "build-frontend": "6785a7424702c56fd75609c5404ef6a1b834bd9dca3a3be056c7979c6d6e34d5",
-    "build-macos": "a5c5acbe293123eb7849534213bdff1b66cb3a2836148a5ef3c091a4a43f36d1",
-    "build-linux": "af28dc471102751a43213efe46996f62c24d6958197d93dda4cb9908f46574e4",
-    "build-windows": "edb83817313328fe4188c2a0840a704baf0b7db69f95be830289b147b3de6502",
+    "build-frontend": "de107ae1a2d545c72e176ca2233b054bd068b06193828389dfefff97a07e8869",
+    "build-macos": "42b502564e90766e630b44e636c0ca6a642f829350cb36662974a0f36b54ff84",
+    "build-linux": "b5eb75e1c4ccf018fa5ace1366f135877082a3055642bfc04fadf85faeb9edba",
+    "build-windows": "cc46c03694d346721c80a3c4fbc7e2f2f9a5352cb8c79739132c4127fa4372ec",
 }
 CI_JOBS = {
     "format",
@@ -2032,7 +2032,7 @@ done
     require_action_step(
         require_job(workflow, "dependency-review"),
         "Reject vulnerable dependency changes",
-        "actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294",
+        "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
     )
     python_sast = require_job(workflow, "python-sast")
     bandit_install_step = {
@@ -2167,12 +2167,12 @@ done
         require_action_step(
             require_job(workflow, job_name),
             "Initialize CodeQL",
-            "github/codeql-action/init@1ad29ea4a422cce9a242a9fae469541dcd08addc",
+            "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
         )
         require_action_step(
             require_job(workflow, job_name),
             "Analyze",
-            "github/codeql-action/analyze@1ad29ea4a422cce9a242a9fae469541dcd08addc",
+            "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
         )
 
 
