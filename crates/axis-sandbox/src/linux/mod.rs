@@ -19,6 +19,7 @@ use crate::sandbox::{SandboxConfig, SandboxError, SandboxImpl};
 use axis_core::connect_attribution::policy_requires_connect_attribution;
 use axis_core::types::SandboxId;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::process::Child;
 
 const CLOSED_FD: i32 = -1;
@@ -277,9 +278,34 @@ impl ParentDeathGuard {
     }
 
     fn wait_for_monitor(&mut self) {
+        // Drop runs this again after finish(); by then the pid may belong to
+        // an unrelated process.
+        if self.monitor_pid <= 0 {
+            return;
+        }
+        self.reap_monitor();
+        self.monitor_pid = 0;
+    }
+
+    fn reap_monitor(&mut self) {
         // The owner-death path may spend up to about 500 ms repeatedly killing
         // the sandbox process group before the monitor exits.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        if let Ok(pidfd) = connect_attribution::pidfd_open(self.monitor_pid as u32, 0) {
+            let exited = netns::wait_for_pidfd_exit(pidfd.as_raw_fd(), deadline).is_ok();
+            drop(pidfd);
+            let mut status = 0;
+            unsafe {
+                if !exited {
+                    libc::kill(self.monitor_pid, libc::SIGKILL);
+                }
+                while libc::waitpid(self.monitor_pid, &mut status, 0) < 0
+                    && current_errno() == libc::EINTR
+                {}
+            }
+            return;
+        }
+        // pidfd_open needs Linux 5.3; older kernels poll instead.
         loop {
             let mut status = 0;
             let ret = unsafe { libc::waitpid(self.monitor_pid, &mut status, libc::WNOHANG) };
@@ -2529,11 +2555,112 @@ fn wait_for_killed_child(child: &mut Child, pid: i32) -> i32 {
     }
 }
 
+/// How long `kill_process_group` waits for the group's processes to exit.
+/// Callers read a returned `axis run` as "its commands ended", but a process
+/// with a large address space can take milliseconds to exit after SIGKILL.
+const PROCESS_GROUP_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn kill_process_group(pid: i32) {
+    let started = std::time::Instant::now();
+    // One SIGKILL reaches every member, including one forked while it is
+    // sent. Sending it again could hit a new group that reused the number.
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
-        while libc::waitpid(-pid, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
     }
+    let reap = || unsafe { while libc::waitpid(-pid, std::ptr::null_mut(), libc::WNOHANG) > 0 {} };
+    // Small processes are gone, reaped by whoever inherited them, within
+    // microseconds; finding the members of a group reads all of /proc.
+    while started.elapsed() < std::time::Duration::from_millis(1) {
+        reap();
+        if process_group_is_empty(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    // The group gains no members now, so they are found once.
+    let mut members = process_group_members(pid);
+    loop {
+        reap();
+        if process_group_is_empty(pid) {
+            return;
+        }
+        if members.is_empty() {
+            // A member /proc does not show counts as running.
+            members = process_group_members(pid);
+        }
+        if !members.is_empty()
+            && !members
+                .iter()
+                .any(|&member| process_is_running(member, pid))
+        {
+            return;
+        }
+        if started.elapsed() >= PROCESS_GROUP_EXIT_TIMEOUT {
+            tracing::warn!(
+                "process group {pid} still runs {} ms after SIGKILL",
+                PROCESS_GROUP_EXIT_TIMEOUT.as_millis()
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn process_group_is_empty(pgid: i32) -> bool {
+    unsafe { libc::kill(-pgid, 0) < 0 && current_errno() == libc::ESRCH }
+}
+
+/// The processes /proc shows in process group `pgid`.
+fn process_group_members(pgid: i32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| proc_stat(pid).is_some_and(|(_, pgrp)| pgrp == pgid))
+        .collect()
+}
+
+/// Whether `pid` is still in process group `pgid` and has not finished
+/// exiting. Zombies have: they have released their memory and left their
+/// cgroup, and whoever inherited them may never reap them.
+fn process_is_running(pid: u32, pgid: i32) -> bool {
+    match proc_stat(pid) {
+        Some((state, pgrp)) if pgrp == pgid => {
+            (state != 'Z' && state != 'X')
+                // A zombie leader whose other threads still run.
+                || std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| tasks.count() > 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether process group `pgid` has a member that has not finished exiting.
+#[cfg(test)]
+fn process_group_has_live_member(pgid: i32) -> bool {
+    // Checked after the scan: a zombie reaped in between leaves the group.
+    let members = process_group_members(pgid);
+    if members.is_empty() {
+        return !process_group_is_empty(pgid);
+    }
+    members
+        .iter()
+        .any(|&member| process_is_running(member, pgid))
+}
+
+fn proc_stat(pid: u32) -> Option<(char, i32)> {
+    proc_stat_state_and_pgrp(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The state and process group fields of a /proc/<pid>/stat line. The command
+/// name before them is in parentheses and may itself contain them.
+fn proc_stat_state_and_pgrp(stat: &str) -> Option<(char, i32)> {
+    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    Some((state, pgrp))
 }
 
 #[cfg(test)]
@@ -3024,6 +3151,197 @@ mod tests {
         );
         kill_process_group(process_group);
         let _ = wait_for_killed_child(&mut child, process_group);
+    }
+
+    #[test]
+    fn parent_death_guard_finish_reaps_the_monitor() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let process_group = child.id() as libc::pid_t;
+
+        let pipe = ParentDeathGuardPipe::new().unwrap();
+        let mut guard = ParentDeathGuard::spawn_for_process_group(process_group, pipe).unwrap();
+        let monitor_pid = guard.monitor_pid;
+        guard.finish();
+
+        let mut status = 0;
+        let ret = unsafe { libc::waitpid(monitor_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(ret, -1, "finish should leave no monitor to reap");
+        assert_eq!(current_errno(), libc::ECHILD);
+        assert_eq!(
+            guard.monitor_pid, 0,
+            "Drop must not wait on a reaped pid that may have been reused"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn parent_death_guard_kills_a_monitor_that_outlives_the_deadline() {
+        let monitor_pid = unsafe { libc::fork() };
+        assert!(monitor_pid >= 0);
+        if monitor_pid == 0 {
+            unsafe {
+                close_inherited_fds_except(libc::STDERR_FILENO);
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let mut guard = ParentDeathGuard {
+            write_fd: CLOSED_FD,
+            monitor_pid,
+        };
+
+        let started = std::time::Instant::now();
+        guard.finish();
+
+        // The deadline is taken before finish() starts its own clock, and a
+        // sleep can end a fraction of a millisecond early.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
+        let mut status = 0;
+        let ret = unsafe { libc::waitpid(monitor_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(ret, -1, "a stuck monitor should be killed and reaped");
+        assert_eq!(current_errno(), libc::ECHILD);
+    }
+
+    #[test]
+    fn parent_death_guard_finish_returns_once_the_monitor_exits() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let process_group = child.id() as libc::pid_t;
+
+        // The polling fallback sleeps 10 ms before its second look, every
+        // time; a loaded host can make any single run slow.
+        let fastest = (0..5)
+            .map(|_| {
+                let pipe = ParentDeathGuardPipe::new().unwrap();
+                let mut guard =
+                    ParentDeathGuard::spawn_for_process_group(process_group, pipe).unwrap();
+                let started = std::time::Instant::now();
+                guard.finish();
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            fastest < std::time::Duration::from_millis(10),
+            "finish took at least {fastest:?}; the pidfd wait was not used"
+        );
+    }
+
+    #[test]
+    fn kill_process_group_returns_once_a_large_member_has_exited() {
+        const MEMBER_BYTES: usize = 256 << 20;
+        let mut ready = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
+        let leader = unsafe { libc::fork() };
+        assert!(leader >= 0);
+        if leader == 0 {
+            unsafe {
+                // Other tests hold locks this process must not keep.
+                close_inherited_fds_except(ready[1]);
+                libc::setpgid(0, 0);
+                if libc::fork() == 0 {
+                    // Touched pages make SIGKILL take milliseconds to finish.
+                    let memory = libc::mmap(
+                        std::ptr::null_mut(),
+                        MEMBER_BYTES,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    if memory != libc::MAP_FAILED {
+                        std::ptr::write_bytes(memory.cast::<u8>(), 1, MEMBER_BYTES);
+                    }
+                    libc::write(ready[1], b"r".as_ptr().cast(), 1);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe {
+            libc::close(ready[1]);
+            let mut byte = 0u8;
+            assert_eq!(libc::read(ready[0], (&mut byte as *mut u8).cast(), 1), 1);
+            libc::close(ready[0]);
+        }
+
+        kill_process_group(leader);
+        let live = process_group_has_live_member(leader);
+
+        unsafe {
+            libc::kill(-leader, libc::SIGKILL);
+            libc::waitpid(leader, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            !live,
+            "kill_process_group returned while a member was still exiting"
+        );
+    }
+
+    #[test]
+    fn process_group_has_live_member_skips_zombies() {
+        let member = unsafe { libc::fork() };
+        assert!(member >= 0);
+        if member == 0 {
+            unsafe {
+                close_inherited_fds_except(libc::STDERR_FILENO);
+                libc::setpgid(0, 0);
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let stat_path = format!("/proc/{member}/stat");
+        let state = || {
+            std::fs::read_to_string(&stat_path)
+                .ok()
+                .and_then(|stat| proc_stat_state_and_pgrp(&stat))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state().is_none_or(|(_, pgrp)| pgrp != member) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "member never set its group"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(process_group_has_live_member(member));
+
+        unsafe {
+            libc::kill(member, libc::SIGKILL);
+        }
+        while state().is_none_or(|(state, _)| state != 'Z') {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "member never became a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let live_as_zombie = process_group_has_live_member(member);
+        unsafe {
+            libc::waitpid(member, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            !live_as_zombie,
+            "an unreaped zombie is not a running member"
+        );
+        assert!(!process_group_has_live_member(member));
+    }
+
+    #[test]
+    fn proc_stat_state_and_pgrp_reads_past_parentheses_in_the_name() {
+        assert_eq!(
+            proc_stat_state_and_pgrp("4242 (a) b (c)) S 1 77 77 0 -1 4194560"),
+            Some(('S', 77))
+        );
+        assert_eq!(
+            proc_stat_state_and_pgrp("4242 (sleep) Z 1 4242 4242"),
+            Some(('Z', 4242))
+        );
+        assert_eq!(proc_stat_state_and_pgrp("garbage"), None);
     }
 
     fn wait_for_recorded_test_pid(
