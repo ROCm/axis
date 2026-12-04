@@ -64,17 +64,17 @@ MXC_REF = "7bf210247986cb73b1b314df60c2f1109c479c0b"
 MXC_LICENSE_SHA256 = "d9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb"
 
 WEBVIEW_PACKAGE = "Microsoft.Web.WebView2"
-WEBVIEW_VERSION = "1.0.4258.31"
+WEBVIEW_VERSION = "1.0.4370.26"
 WEBVIEW_CONTENT_HASH = (
-    "sHVZ2MQrHT1J3q5/6csn0fIP27rzpTO/RRC+wPQDrZheB7T4t2n+"
-    "vVbY6SdCKr4WRV9s/gmBM3PPMWWJtoDzMg=="
+    "fCmdjhw8Gg+cbvEkyF+ygObcByFk35WVxTUmLkjSwjhDuLg4V9P7"
+    "EVPn3rj3g9M2I3WHes/efHS2tIpGX/NCEA=="
 )
 WEBVIEW_URL = (
     "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/"
-    "1.0.4258.31/microsoft.web.webview2.1.0.4258.31.nupkg"
+    "1.0.4370.26/microsoft.web.webview2.1.0.4370.26.nupkg"
 )
 WEBVIEW_ARCHIVE_SHA256 = (
-    "56f7f4b8bf9aee4b8efefbbdd4f67d5f74ebd1b100ed0806da71bf76af481aa9"
+    "1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4"
 )
 WEBVIEW_FILE_HASHES = {
     "LICENSE.txt": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55",
