@@ -16,7 +16,7 @@ use axis_core::types::SandboxId;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::str::FromStr;
@@ -649,6 +649,7 @@ fn run_cmd_cleared_env_status_with_timeout(
     let child_pid = libc::pid_t::try_from(child.id())
         .map_err(|_| format!("privileged command '{program}' returned an invalid process id"))?;
     let deadline = Instant::now() + timeout;
+    let child_pidfd = open_child_pidfd(child_pid);
 
     loop {
         match child.try_wait() {
@@ -679,8 +680,44 @@ fn run_cmd_cleared_env_status_with_timeout(
             });
         }
 
-        std::thread::sleep(
-            HELPER_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        wait_for_child_change(child_pidfd.as_ref(), owner_guard_fd, deadline);
+    }
+}
+
+/// A pidfd for an unreaped child of this process, or `None` where the kernel
+/// has no `pidfd_open` (before Linux 5.3).
+fn open_child_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as RawFd };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Sleeps until the child behind `pidfd` exits, the owner guard reports the
+/// owner gone, or `until`. Callers re-check all three after it returns. Without
+/// a pidfd it falls back to one `HELPER_POLL_INTERVAL` step.
+fn wait_for_child_change(pidfd: Option<&OwnedFd>, owner_guard_fd: Option<RawFd>, until: Instant) {
+    let remaining = until.saturating_duration_since(Instant::now());
+    let Some(pidfd) = pidfd else {
+        std::thread::sleep(HELPER_POLL_INTERVAL.min(remaining));
+        return;
+    };
+    let timeout_ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    let mut poll_fds = [
+        libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: owner_guard_fd.unwrap_or(-1),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        },
+    ];
+    unsafe {
+        libc::poll(
+            poll_fds.as_mut_ptr(),
+            poll_fds.len() as libc::nfds_t,
+            timeout_ms,
         );
     }
 }
@@ -692,7 +729,10 @@ fn run_privileged_command_in_namespace(
     timeout: Duration,
     command_uid: PrivilegedCommandUid,
 ) -> Result<(), String> {
-    let mut launcher = Clone3CommandNamespaceLauncher { command_uid };
+    let mut launcher = Clone3CommandNamespaceLauncher {
+        command_uid,
+        init_pidfd: None,
+    };
     run_privileged_command_in_namespace_with(program, args, owner_guard_fd, timeout, &mut launcher)
 }
 
@@ -702,10 +742,22 @@ trait CommandNamespaceLauncher {
     fn try_wait(&mut self, pid: libc::pid_t) -> Result<Option<libc::c_int>, std::io::Error>;
 
     fn terminate(&mut self, pid: libc::pid_t) -> Result<(), String>;
+
+    /// Waits before the next `try_wait`, returning early when the launched
+    /// process exits or the owner guard fires, and no later than `until`.
+    fn wait_for_change(
+        &mut self,
+        _pid: libc::pid_t,
+        owner_guard_fd: Option<RawFd>,
+        until: Instant,
+    ) {
+        wait_for_child_change(None, owner_guard_fd, until);
+    }
 }
 
 struct Clone3CommandNamespaceLauncher {
     command_uid: PrivilegedCommandUid,
+    init_pidfd: Option<OwnedFd>,
 }
 
 impl CommandNamespaceLauncher for Clone3CommandNamespaceLauncher {
@@ -728,7 +780,17 @@ impl CommandNamespaceLauncher for Clone3CommandNamespaceLauncher {
             );
         }
         close_fds(&[helper_guard_fd]);
+        self.init_pidfd = open_child_pidfd(init_pid);
         Ok(init_pid)
+    }
+
+    fn wait_for_change(
+        &mut self,
+        _pid: libc::pid_t,
+        owner_guard_fd: Option<RawFd>,
+        until: Instant,
+    ) {
+        wait_for_child_change(self.init_pidfd.as_ref(), owner_guard_fd, until);
     }
 
     fn try_wait(&mut self, pid: libc::pid_t) -> Result<Option<libc::c_int>, std::io::Error> {
@@ -793,9 +855,7 @@ fn run_privileged_command_in_namespace_with<L: CommandNamespaceLauncher>(
                 Err(error) => format!("{timeout_error}; {error}"),
             });
         }
-        std::thread::sleep(
-            HELPER_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-        );
+        launcher.wait_for_change(init_pid, owner_guard_fd, deadline);
     }
 }
 
@@ -2692,16 +2752,28 @@ fn wait_for_helper_child_or_owner_death(
             }
         }
 
-        let mut poll_fd = libc::pollfd {
-            fd: owner_guard_fd,
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-            revents: 0,
-        };
-        let polled = unsafe { libc::poll(&mut poll_fd, 1, 100) };
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: owner_guard_fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: child.pidfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let polled =
+            unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, 100) };
         if polled == 0 {
             continue;
         }
         if polled < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        // Only the target exited; `try_wait` reaps it on the next pass.
+        if polled > 0 && poll_fds[0].revents == 0 {
             continue;
         }
         let initial_error = (polled < 0)
@@ -4110,6 +4182,36 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("status"));
         assert!(!error.contains("untrusted-secret-output"));
+
+        assert_eq!(unsafe { libc::kill(owner, libc::SIGKILL) }, 0);
+        assert_eq!(wait_for_helper_child(owner), 128 + libc::SIGKILL);
+        close_fds(&[owner_pidfd]);
+    }
+
+    #[test]
+    fn bounded_command_returns_when_the_command_exits() {
+        let owner = spawn_paused_test_process();
+        let owner_pidfd = open_test_pidfd(owner);
+        // A poll interval would make every run take at least one interval;
+        // the fastest of a few runs stays well under it on a loaded host too.
+        let fastest = (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                run_cmd_cleared_env_with_timeout(
+                    "/bin/true",
+                    &[],
+                    Some(owner_pidfd),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(
+            fastest < HELPER_POLL_INTERVAL,
+            "fastest bounded command took {fastest:?}"
+        );
 
         assert_eq!(unsafe { libc::kill(owner, libc::SIGKILL) }, 0);
         assert_eq!(wait_for_helper_child(owner), 128 + libc::SIGKILL);

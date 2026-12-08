@@ -1066,9 +1066,12 @@ fn backend_enforces_system_service_restriction(backend: PlatformBackendSelection
 /// Rootless MXC strict proxy uses host loopback instead, where the proxy
 /// serves only the sandbox's own processes.
 pub fn proxy_bind_addr(id: SandboxId, policy: &Policy, port: u16) -> std::net::SocketAddr {
+    // An explicit `axis_native` provider never runs on MXC, so it needs no
+    // capability probe (which spawns `axis-netns-helper check`) to decide.
     #[cfg(target_os = "linux")]
     if matches!(policy.network.mode, axis_core::policy::NetworkMode::Proxy)
-        && !rootless_mxc_proxy(policy, crate::linux::strategy::native_proxy_setup(policy))
+        && (policy.runtime.provider == RuntimeProvider::AxisNative
+            || !rootless_mxc_proxy(policy, crate::linux::strategy::native_proxy_setup(policy)))
     {
         return crate::linux::netns::proxy_bind_addr(id, port);
     }
