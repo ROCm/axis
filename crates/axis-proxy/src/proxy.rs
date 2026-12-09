@@ -358,6 +358,9 @@ impl AxisProxy {
                     continue;
                 }
             };
+            // The relay forwards each read as its own write; with Nagle on, a small
+            // write waits for the previous one's ACK, a full round trip per stall.
+            let _ = stream.set_nodelay(true);
             let proxy_addr = stream.local_addr()?;
             let expected_peer_ip = strict_proxy_expected_peer(proxy_addr)?;
             let context = ProxyConnectionContext {
@@ -856,7 +859,10 @@ async fn connect_to_resolved_addresses(
     let mut last_error = None;
     for address in addresses {
         match tokio::net::TcpStream::connect(*address).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(error) => last_error = Some((*address, error)),
         }
     }
@@ -1983,6 +1989,16 @@ network:
         let host_peer = observed_peer(Ipv4Addr::LOCALHOST).await;
         let error = authenticate_proxy_peer(Some(expected_sandbox_ip), host_peer).unwrap_err();
         assert!(error.to_string().contains("unauthenticated proxy peer"));
+    }
+
+    #[tokio::test]
+    async fn upstream_connections_disable_nagle() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream =
+            connect_to_resolved_addresses("localhost", &[listener.local_addr().unwrap()])
+                .await
+                .unwrap();
+        assert!(upstream.nodelay().unwrap());
     }
 
     #[test]
