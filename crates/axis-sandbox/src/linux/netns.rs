@@ -36,6 +36,7 @@ const HELPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_COMMAND_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const HELPER_PAYLOAD_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+const HOST_VETH_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const HELPER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const HELPER_EXIT_ALREADY_COMPLETED: i32 = 10;
@@ -361,9 +362,10 @@ fn create_command_plan_with_paths(
         ip_with_paths(paths, ["netns", "add", ns]),
         ip_with_paths(
             paths,
-            ["link", "add", host, "type", "veth", "peer", "name", sandbox],
+            [
+                "link", "add", host, "type", "veth", "peer", "name", sandbox, "netns", ns,
+            ],
         ),
-        ip_with_paths(paths, ["link", "set", sandbox, "netns", ns]),
         ip_with_paths(paths, ["addr", "add", &allocation.host_cidr, "dev", host]),
         ip_with_paths(paths, ["link", "set", host, "up"]),
         ip_with_paths(
@@ -2269,7 +2271,10 @@ impl HelperCleanupHooks for DefaultHelperCleanupHooks {
         paths: &NetnsCommandPaths,
         runner: &mut dyn CommandRunner,
     ) -> Result<(), String> {
-        rollback_created_resources(allocation, CreatedNetnsResources::complete(), paths, runner)
+        if destroy_namespace_after_target_exit(allocation, paths, runner)? {
+            delete_host_veth_if_it_outlives_namespace(&allocation.veth_host, paths, runner)?;
+        }
+        Ok(())
     }
 
     fn finalize_state(&mut self, sandbox_id: SandboxId, owner_alive: bool) -> Result<(), String> {
@@ -2279,6 +2284,54 @@ impl HelperCleanupHooks for DefaultHelperCleanupHooks {
             remove_helper_state(sandbox_id)
         }
     }
+}
+
+/// Returns whether the host veth was left for the kernel to destroy with the
+/// namespace; if the namespace delete fails, both are deleted explicitly.
+fn destroy_namespace_after_target_exit(
+    allocation: &ProxyNetnsAllocation,
+    paths: &NetnsCommandPaths,
+    runner: &mut dyn CommandRunner,
+) -> Result<bool, String> {
+    let command = ip_with_paths(paths, ["netns", "del", &allocation.namespace]);
+    if runner.run(&command, None).is_ok() {
+        return Ok(true);
+    }
+    rollback_created_resources(allocation, CreatedNetnsResources::complete(), paths, runner)?;
+    Ok(false)
+}
+
+/// Anything still holding the namespace keeps the host veth and its route
+/// alive, so a detached child deletes the veth if it outlives the namespace.
+fn delete_host_veth_if_it_outlives_namespace(
+    veth_host: &str,
+    paths: &NetnsCommandPaths,
+    runner: &mut dyn CommandRunner,
+) -> Result<(), String> {
+    let link = std::path::Path::new("/sys/class/net").join(veth_host);
+    let command = ip_ignore_missing_link_with_paths(paths, ["link", "del", veth_host]);
+    match unsafe { libc::fork() } {
+        child if child < 0 => return runner.run(&command, None),
+        0 => {}
+        _ => return Ok(()),
+    }
+    // Callers wait for EOF on AXIS's output and for the state lock.
+    unsafe {
+        libc::setsid();
+        super::close_inherited_fds_except(2);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        for fd in 0..3 {
+            libc::dup2(null, fd);
+        }
+    }
+    let deadline = Instant::now() + HOST_VETH_RELEASE_TIMEOUT;
+    while link.exists() && Instant::now() < deadline {
+        std::thread::sleep(HELPER_POLL_INTERVAL);
+    }
+    if link.exists() {
+        let _ = runner.run(&command, None);
+    }
+    unsafe { libc::_exit(0) }
 }
 
 fn cleanup_helper_allocation_after_target_exit_with<H, F>(
@@ -6285,6 +6338,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn target_exit_cleanup_deletes_only_namespace_unless_that_fails() {
+        let sandbox_id = SandboxId::from_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let allocation = proxy_netns_allocation(sandbox_id, 3128);
+        let paths = fixed_test_paths();
+        let netns_del = format!("/usr/sbin/ip netns del {}", allocation.namespace);
+        let link_del = format!("/usr/sbin/ip link del {}", allocation.veth_host);
+        let render = |runner: &FakeRunner| {
+            runner
+                .commands
+                .iter()
+                .map(|command| format!("{} {}", command.program, command.args.join(" ")))
+                .collect::<Vec<_>>()
+        };
+
+        let mut runner = FakeRunner::default();
+        assert_eq!(
+            destroy_namespace_after_target_exit(&allocation, &paths, &mut runner),
+            Ok(true)
+        );
+        assert_eq!(render(&runner), vec![netns_del.clone()]);
+
+        let mut runner = FakeRunner {
+            fail_at: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            destroy_namespace_after_target_exit(&allocation, &paths, &mut runner),
+            Ok(false)
+        );
+        assert_eq!(
+            render(&runner),
+            vec![netns_del.clone(), link_del, netns_del]
+        );
+    }
+
     struct RecordingCleanupHooks<'a> {
         events: &'a RefCell<Vec<String>>,
         fail_payload_boundary: bool,
@@ -6582,6 +6671,17 @@ mod tests {
             .collect();
 
         assert!(rendered.iter().any(|cmd| cmd.contains("ip netns add")));
+        assert_eq!(
+            rendered[1],
+            format!(
+                "ip link add {} type veth peer name {} netns {}",
+                allocation.veth_host, allocation.veth_sandbox, allocation.namespace
+            )
+        );
+        assert!(!rendered.contains(&format!(
+            "ip link set {} netns {}",
+            allocation.veth_sandbox, allocation.namespace
+        )));
         assert!(
             rendered
                 .iter()
