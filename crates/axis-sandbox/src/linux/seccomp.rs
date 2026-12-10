@@ -261,9 +261,10 @@ const UNSUPPORTED_XATTR_SYSCALLS: &[(u32, &str)] = &[
     (466, "removexattrat"),
 ];
 
-/// Each pair is an allowed syscall and its fd or `*at` variant, which reaches
-/// the same checks. A policy that blocks the first by name blocks the second
-/// too, as it did when the variant was not allowlisted.
+/// Each pair is an allowed syscall and a sibling that reaches the same kernel
+/// checks: its fd or `*at` variant, or, for `sendmsg` and `recvmsg`, the call
+/// that handles several messages at once. A policy that blocks the first by
+/// name blocks the second too, as it did when the sibling was not allowlisted.
 const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("chdir", "fchdir"),
     ("chmod", "fchmod"),
@@ -271,6 +272,10 @@ const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("link", "linkat"),
     ("symlink", "symlinkat"),
     ("close", "close_range"),
+    // Several `sendmsg` or `recvmsg` calls in one: blocking the single-message
+    // call must not leave the batched one open.
+    ("sendmsg", "sendmmsg"),
+    ("recvmsg", "recvmmsg"),
 ];
 
 /// Allowed only when the policy asks for AMD GPU passthrough. The ROCm runtime
@@ -1693,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_blocking_a_syscall_also_blocks_its_fd_or_at_variant() {
+    fn policy_blocking_a_syscall_also_blocks_its_sibling() {
         let unblocked =
             SeccompFilterSpec::from_policy(&ProcessPolicy::default(), SeccompOptions::default())
                 .unwrap();
@@ -2468,6 +2473,68 @@ mod tests {
         assert_eq!(
             run_seccomp_probe(&ProcessPolicy::default(), options, probe_unix_socketpair),
             PROBE_ALLOWED
+        );
+    }
+
+    const SYS_SENDMSG: u32 = 46;
+    const SYS_RECVMSG: u32 = 47;
+    const SYS_SENDMMSG: u32 = 307;
+    const SYS_RECVMMSG: u32 = 299;
+
+    #[test]
+    fn batched_message_calls_are_blocked_with_their_single_message_call() {
+        let decisions = |blocked: &[&str], options: SeccompOptions| {
+            let policy = ProcessPolicy {
+                blocked_syscalls: blocked.iter().map(|name| name.to_string()).collect(),
+                ..ProcessPolicy::default()
+            };
+            let spec = SeccompFilterSpec::from_policy(&policy, options).unwrap();
+            [SYS_SENDMSG, SYS_SENDMMSG, SYS_RECVMSG, SYS_RECVMMSG].map(|nr| {
+                let decision = spec.decision_for(AUDIT_ARCH_X86_64, nr, [0; 6]);
+                assert_eq!(
+                    decision,
+                    bpf_decision_for(&spec, AUDIT_ARCH_X86_64, nr, [0; 6])
+                );
+                decision
+            })
+        };
+        let allow = FilterDecision::Allow;
+        let deny = FilterDecision::Errno(libc::EPERM);
+        // glibc's resolver sends with sendmmsg and receives with recvmmsg.
+        for options in [
+            SeccompOptions::default(),
+            SeccompOptions::deny_network_socket_domains(),
+            SeccompOptions::default()
+                .notify_connect()
+                .deny_unix_datagram_sockets(),
+        ] {
+            assert_eq!(decisions(&[], options), [allow, allow, allow, allow]);
+        }
+        assert_eq!(
+            decisions(&["sendmsg"], SeccompOptions::default()),
+            [deny, deny, allow, allow],
+            "blocking sendmsg also blocks sendmmsg"
+        );
+        assert_eq!(
+            decisions(&["recvmsg"], SeccompOptions::default()),
+            [allow, allow, deny, deny],
+            "blocking recvmsg also blocks recvmmsg"
+        );
+        assert_eq!(
+            decisions(&["sendmmsg", "recvmmsg"], SeccompOptions::default()),
+            [allow, deny, allow, deny]
+        );
+    }
+
+    #[test]
+    fn runtime_blocking_sendmsg_also_blocks_sendmmsg() {
+        let blocked = ProcessPolicy {
+            blocked_syscalls: vec!["sendmsg".into()],
+            ..ProcessPolicy::default()
+        };
+        assert_eq!(
+            run_seccomp_probe(&blocked, SeccompOptions::default(), probe_sendmmsg),
+            PROBE_DENIED
         );
     }
 
