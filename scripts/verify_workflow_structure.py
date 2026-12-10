@@ -143,7 +143,7 @@ EXACT_NIGHTLY_JOB_DIGESTS = {
     "publish": "8ad1f2ac583a1341d845b360726c7d45e24903fb06d0dbfc635c205046bf3c41",
 }
 EXACT_GUI_JOB_DIGESTS = {
-    "build-frontend": "de107ae1a2d545c72e176ca2233b054bd068b06193828389dfefff97a07e8869",
+    "build-frontend": "8f6b449c0c21ac8758466995dfb9c9441e81f69f3856aa4d44fa1eddb7e409af",
     "build-macos": "42b502564e90766e630b44e636c0ca6a642f829350cb36662974a0f36b54ff84",
     "build-linux": "b5eb75e1c4ccf018fa5ace1366f135877082a3055642bfc04fadf85faeb9edba",
     "build-windows": "cc46c03694d346721c80a3c4fbc7e2f2f9a5352cb8c79739132c4127fa4372ec",
