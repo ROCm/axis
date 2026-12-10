@@ -14,13 +14,13 @@ export const reviewedShippedDevPackages = new Map([
     "node_modules/vite",
     {
       name: "vite",
-      version: "8.4.0",
+      version: "8.4.1",
       license: "MIT",
-      resolved: "https://registry.npmjs.org/vite/-/vite-8.4.0.tgz",
+      resolved: "https://registry.npmjs.org/vite/-/vite-8.4.1.tgz",
       integrity:
-        "sha512-X2nUJg+9cutlz3hzqyO6p+WTwk9H257DjwAEf9EQYUFrQbDItmetadi9gYmb+l7VDy4r3VXLUnmLTwuPmzejDw==",
+        "sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==",
       licenseFile: "LICENSE.md",
-      licenseSha256: "2766dec1874ab68acb200d6dd68c846482250d7fa245710eced29f6348c51d44",
+      licenseSha256: "08e33b877348f46a921426e3defcc97d010e720a20e21ebf008ce5d655d1e7aa",
       shippedComponent: "Vite module-preload polyfill",
     },
   ],
