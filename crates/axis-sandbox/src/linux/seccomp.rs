@@ -38,6 +38,8 @@ const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const ARG_SIZE: u32 = 8;
 
 const AF_UNIX: u32 = 1;
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
 const SOCK_DGRAM: u32 = 2;
 const SOCK_TYPE_MASK: u32 = 0xf;
 
@@ -480,6 +482,18 @@ impl SeccompOptions {
         }
     }
 
+    /// Unix, IPv4 and IPv6 sockets only, for a workload whose network
+    /// namespace has nothing but `lo`. Netlink, packet, vsock and every other
+    /// family stay refused.
+    pub(crate) fn deny_network_socket_domains_except_ip() -> Self {
+        Self {
+            socket_domain_policy: SocketDomainPolicy::DenyAllExcept(vec![
+                AF_UNIX, AF_INET, AF_INET6,
+            ]),
+            ..Self::deny_network_socket_domains()
+        }
+    }
+
     pub(crate) fn notify_connect(mut self) -> Self {
         self.notify_connect = true;
         self
@@ -528,6 +542,15 @@ impl SeccompOptions {
             &self.socket_domain_policy,
             SocketDomainPolicy::DenyAllExcept(allowed_domains)
                 if allowed_domains.as_slice() == [AF_UNIX]
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allows_only_unix_and_ip_socket_domains(&self) -> bool {
+        matches!(
+            &self.socket_domain_policy,
+            SocketDomainPolicy::DenyAllExcept(allowed_domains)
+                if allowed_domains.as_slice() == [AF_UNIX, AF_INET, AF_INET6]
         )
     }
 
@@ -1838,6 +1861,53 @@ mod tests {
                 [AF_UNIX as u64, 0, 0, 0, 0, 0]
             ),
             FilterDecision::Allow
+        );
+    }
+
+    #[test]
+    fn loopback_socket_domain_policy_allows_only_unix_and_ip() {
+        let spec = SeccompFilterSpec::from_policy(
+            &ProcessPolicy::default(),
+            SeccompOptions::deny_network_socket_domains_except_ip(),
+        )
+        .unwrap();
+
+        for domain in DOCUMENTED_NETWORK_SOCKET_DOMAINS
+            .iter()
+            .copied()
+            .filter(|domain| ![AF_INET, AF_INET6].contains(domain))
+            .chain([9_999])
+        {
+            for syscall_nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
+                let args = [domain as u64, 0, 0, 0, 0, 0];
+                assert_eq!(
+                    spec.decision_for(AUDIT_ARCH_X86_64, syscall_nr, args),
+                    FilterDecision::Errno(libc::EPERM),
+                    "syscall {syscall_nr} domain {domain} should be denied"
+                );
+                assert_eq!(
+                    bpf_decision_for(&spec, AUDIT_ARCH_X86_64, syscall_nr, args),
+                    FilterDecision::Errno(libc::EPERM),
+                    "generated BPF: syscall {syscall_nr} domain {domain} should be denied"
+                );
+            }
+        }
+        for domain in [AF_UNIX, AF_INET, AF_INET6] {
+            let args = [domain as u64, 0, 0, 0, 0, 0];
+            assert_eq!(
+                spec.decision_for(AUDIT_ARCH_X86_64, SYS_SOCKET, args),
+                FilterDecision::Allow,
+                "socket domain {domain} should be allowed"
+            );
+            assert_eq!(
+                bpf_decision_for(&spec, AUDIT_ARCH_X86_64, SYS_SOCKET, args),
+                FilterDecision::Allow,
+                "generated BPF: socket domain {domain} should be allowed"
+            );
+        }
+        assert!(
+            SeccompOptions::deny_network_socket_domains_except_ip()
+                .allows_only_unix_and_ip_socket_domains()
         );
     }
 
