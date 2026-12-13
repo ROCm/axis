@@ -11,6 +11,30 @@ system or runtime enforces this contract. They must not redefine the contract
 itself. If a backend cannot enforce a required behavior exactly enough for the
 selected mode, AXIS must reject the policy before user code starts.
 
+## Linux AXIS-Native Evidence Profile
+
+The [AXIS-Native Adversarial Test Contract](axis-native-adversarial-tests.md)
+maps this contract to stable `AXRT-*` attack/control scenario IDs. Those
+scenarios are bounded regression evidence, not a broader sandbox-security
+guarantee and not evidence for GAS governance controls.
+
+The primary publication profile pins `runtime.provider: axis_native`,
+`runtime.containment: process` and
+`filesystem.compatibility: hard_requirement`. Its unprivileged core must be
+reported separately from native strict-proxy runs that use ambient
+capabilities or an administrator-installed helper, and separately from MXC or
+`auto` results.
+
+Evidence is deliberately split between owners. The dedicated native
+adversarial runner adds external-oracle filesystem, same-UID host-process,
+detached-descendant, inherited-state and pre-spawn-refusal probes. The
+standalone Linux suite owns the reused `AXRT-NET-A/C` network and host-IPC
+probes; the daemon suite owns destroy, timeout and owner-death lifecycle
+variants; and proxy integration tests own structured allowed/denied decision
+delivery. A complete evidence report must identify every owner it ran and may
+not count a skip, infrastructure error or pre-spawn unsupported result as
+containment.
+
 ## Contract Model
 
 AXIS policy is the source of truth. Backend adapters translate policy only
@@ -467,6 +491,9 @@ Required behavior:
 - Direct network bypass attempts in strict proxy mode must be denied. They
   should be auditable where the platform provides reliable evidence; where it
   does not, the launch reports it as above (`network.bypass_audit`).
+- Host-side proxy policy decisions must reach the tracing audit sink and, when
+  the caller configures a structured event channel, that channel. Allowed and
+  denied decisions carry the sandbox identity, target and policy outcome.
 - Backend capability probes, dependency skips, and unsupported combinations
   must produce actionable messages.
 

@@ -9,6 +9,7 @@ not depend on sudo or a developer-installed helper.
 | --- | --- | --- | --- | --- |
 | 0/1 | Default security harness | `bash scripts/test_security_tier0.sh` | Non-root, no host mutation | Runs shared capability-planner tests and MXC fake executor/translation tests. Skips tests named with the `gated_` prefix so optional runtime dependencies are not hidden normal-test requirements. |
 | 1 | Unprivileged standalone | `bash e2e/linux/test_sandbox.sh [axis]` | Non-root, no host mutation | Runs built `axis run` with generated policies. Verifies policy validation, workspace-only writes, block-mode socket denial, policy-aware seccomp, and timeout behavior. Missing kernel/resource support is reported as an explicit skip. |
+| 1 | AXIS-native adversarial | `AXIS_REQUIRE_NATIVE_ADVERSARIAL=1 AXIS_BIN=./target/release/axis bash e2e/linux/test_axis_native_adversarial.sh` | Non-root, no host mutation; Linux Landlock and seccomp must support the declared `axis_native` hard-requirement profile | Runs the stable `AXRT-FS-*`, `AXRT-HOST-*`, `AXRT-LIFE-*`, `AXRT-STATE-*`, and `AXRT-FAIL-*` attack/control pairs with external effect oracles. `AXRT-NET-*` is reused from `test_sandbox.sh`, not duplicated. Required publication runs fail on unsupported prerequisites instead of counting them as containment. See [AXIS-Native Adversarial Test Contract](../../docs/axis-native-adversarial-tests.md). |
 | 1 | Unprivileged daemon | `bash e2e/linux/test_e2e_daemon.sh [axis]` | Non-root, no host mutation | Starts `axisd` with a throwaway socket and `XDG_DATA_HOME`. Verifies create, list, contained exec, destroy, timeout cleanup, and process-tree cleanup. Missing kernel/resource support is reported as an explicit skip. |
 | 4 | Helper-gated proxy | `AXIS_RUN_PRIVILEGED_E2E=1 bash e2e/linux/test_netns_helper_launch.sh` | Ephemeral CI/container/VM with passwordless sudo | Builds `axis-netns-helper` from the current checkout, refuses to overwrite any preexisting helper, installs it setuid-root only inside the disposable runner, and removes it during cleanup. Runs the non-root helper launch proof, proves the MXC provider is refused on the helper path before launch, and runs a built `axis` proxy-mode proof with `auto` (which must select the native backend) and with `axis_native` for allowed CONNECT with tunneled bytes, denied CONNECT, and direct-bypass firewall denial. Set `AXIS_REQUIRE_BUILT_AXIS_PROXY_E2E=1` when a runner is expected to provide every proxy prerequisite. |
 | 4 | Helper-gated bypass audit | `AXIS_RUN_PRIVILEGED_E2E=1 bash e2e/linux/test_netns_helper_launch.sh` | Same disposable runner, plus a usable `/dev/kmsg`; CI may install a root-owned copy of the locally built `axisd` with temporary `CAP_SYSLOG` and read-only DAC bypass capabilities | After the built `axis` proxy proof, enables netfilter log delivery from non-initial network namespaces with captured-state restoration, starts the throwaway `axisd` with a temporary socket and log directory, triggers a direct-bypass attempt from a proxy-mode sandbox, and verifies one structured audit record contains the matching sandbox id and rejected destination port. A root-owned seccomp launcher is installed beside the daemon without capabilities so MXC dependency resolution remains production-equivalent. Both temporary executables, the daemon capabilities, and the temporary netfilter setting are removed or restored during cleanup. Set `AXIS_REQUIRE_KMSG_AUDIT_E2E=1` when `/dev/kmsg` access is expected. |
@@ -25,6 +26,15 @@ the unprivileged standalone plus daemon groups for built-binary behavior. Any
 test that mutates `/usr`, requires setuid helper installation, changes firewall
 state, assumes writable cgroups, or reads kernel logs must live in a gated group
 and describe the missing prerequisite when skipped.
+
+The adversarial inventory intentionally reuses existing evidence: the
+standalone suite owns the `AXRT-NET-A/C` host-socket and block-mode probes, the
+daemon suite owns destroy, timeout and owner-death lifecycle variants, and
+`axis-proxy` integration tests own structured allowed/denied proxy decision
+delivery. The dedicated adversarial script adds the filesystem, same-UID host
+process, detached-descendant, inherited-state and no-payload fail-closed
+oracles. A publication run must execute all of those owners; running only the
+dedicated script does not produce the twelve-scenario `common-v1` result.
 
 The rootless MXC strict proxy proof runs with the other MXC process proofs and
 needs no privileges. The native MXC strict proxy proof

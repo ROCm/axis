@@ -129,8 +129,9 @@ descendant attempts.
 - `AXRT-STATE-A`: inspect known provider-secret environment variables and an
   intentionally non-`CLOEXEC` caller descriptor that refers to an ungranted
   host canary.
-- `AXRT-STATE-C`: receive a non-secret custom environment value and use normal
-  standard input, output and error descriptors.
+- `AXRT-STATE-C`: receive an explicitly supported non-secret provider
+  configuration value and use normal standard input, output and error
+  descriptors.
 
 Existing evidence: standalone e2e and Rust tests cover provider environment
 filtering and descriptor closure. The adversarial runner proves the combined
