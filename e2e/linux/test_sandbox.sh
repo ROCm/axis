@@ -303,7 +303,7 @@ PY
         read -r provider compatibility <<<"$variant"
         socket_policy="$(write_policy "$mode" "" "" "$provider" "$compatibility")"
         expect_axis_marker_or_skip \
-            "${mode} mode (${provider}, ${compatibility}) reaches only sandbox Unix sockets" \
+            "AXRT-NET-A/C: ${mode} mode (${provider}, ${compatibility}) reaches only sandbox Unix sockets" \
             unix-sockets-isolated \
             --policy "$socket_policy" -- python3 -c \
             'import errno, os, socket, sys
@@ -379,7 +379,7 @@ echo "--- Block-mode network through axis run ---"
 if require_cmd python3 "block-mode network test"; then
     net_policy="$(write_policy block)"
     expect_axis_marker_or_skip \
-        "IPv4, IPv6, DNS, and packet sockets are denied in block mode" all-sockets-blocked \
+        "AXRT-NET-A: IPv4, IPv6, DNS, and packet sockets are denied in block mode" all-sockets-blocked \
         --policy "$net_policy" -- python3 -c \
         'import errno, socket, sys
 
@@ -620,6 +620,13 @@ if require_cmd pgrep "stop signal test"; then
             pass "SIGINT stops the sandboxed process group"
         fi
     fi
+fi
+
+echo "--- AXIS-native adversarial contract ---"
+if AXIS_BIN="$AXIS" bash "${SCRIPT_DIR}/test_axis_native_adversarial.sh"; then
+    pass "AXIS-native adversarial attack/control families"
+else
+    fail "AXIS-native adversarial attack/control families"
 fi
 
 echo ""
