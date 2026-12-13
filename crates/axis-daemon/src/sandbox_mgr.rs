@@ -74,6 +74,7 @@ pub struct SandboxManager {
     gpu_manager: WorkerManager,
     inference_server: Option<InferenceServer>,
     audit: AuditLog,
+    event_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
     sandbox_base_dir: PathBuf,
     #[cfg(target_os = "linux")]
     bypass_audit_tokens: BypassAuditTokens,
@@ -100,13 +101,14 @@ impl SandboxManager {
         let bypass_audit_tokens = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
         #[cfg(all(target_os = "linux", not(test)))]
-        spawn_linux_bypass_audit_collector(bypass_audit_tokens.clone(), event_tx);
+        spawn_linux_bypass_audit_collector(bypass_audit_tokens.clone(), event_tx.clone());
 
         Self {
             sandboxes: HashMap::new(),
             gpu_manager: WorkerManager::new(worker_binary),
             inference_server: None,
             audit,
+            event_tx,
             sandbox_base_dir,
             #[cfg(target_os = "linux")]
             bypass_audit_tokens,
@@ -123,11 +125,11 @@ impl SandboxManager {
         env: Vec<(String, String)>,
     ) -> Result<SandboxId, String> {
         let id = SandboxId::new();
-        let workspace_dir = {
+        let (workspace_dir, event_tx) = {
             let manager = mgr.lock().await;
             let workspace_dir = manager.sandbox_base_dir.join(id.to_string());
             std::fs::create_dir_all(&workspace_dir).map_err(|e| e.to_string())?;
-            workspace_dir
+            (workspace_dir, manager.event_tx.clone())
         };
         let policy_name = policy.name.clone();
         let gpu_enabled = policy.gpu.enabled;
@@ -138,7 +140,7 @@ impl SandboxManager {
 
         // 2. Start the proxy only for proxy-mode policies.
         let (proxy_addr, proxy_shutdown, connect_attribution, proxy_peer) =
-            match start_proxy_for_sandbox(id, &policy, inference_endpoint).await {
+            match start_proxy_for_sandbox(id, &policy, inference_endpoint, event_tx).await {
                 Ok(proxy) => proxy,
                 Err(e) => {
                     cleanup_failed_create_workspace(&workspace_dir);
@@ -222,12 +224,17 @@ impl SandboxManager {
             manager.bypass_audit_tokens.clone()
         };
         let inference_endpoint = ensure_inference_server_from_shared(mgr.clone(), &policy).await;
+        let event_tx = {
+            let manager = mgr.lock().await;
+            manager.event_tx.clone()
+        };
 
         run_contained_exec(
             policy,
             workspace,
             env,
             inference_endpoint,
+            event_tx,
             #[cfg(target_os = "linux")]
             bypass_audit_tokens,
             command,
@@ -847,6 +854,7 @@ async fn run_contained_exec(
     workspace: PathBuf,
     env: SandboxEnv,
     inference_endpoint: Option<SocketAddr>,
+    event_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
     #[cfg(target_os = "linux")] bypass_audit_tokens: BypassAuditTokens,
     command: String,
     args: Vec<String>,
@@ -859,7 +867,7 @@ async fn run_contained_exec(
         policy_uses_proxy(&policy),
     );
     let (exec_proxy_addr, mut exec_proxy_shutdown, exec_connect_attribution, exec_proxy_peer) =
-        start_proxy_for_sandbox(exec_id, &policy, inference_endpoint).await?;
+        start_proxy_for_sandbox(exec_id, &policy, inference_endpoint, event_tx).await?;
     let config = contained_exec_config_from(ContainedExecConfigInput {
         policy: &policy,
         workspace_dir: &workspace,
@@ -982,6 +990,7 @@ async fn start_proxy_for_sandbox(
     id: SandboxId,
     policy: &Policy,
     inference_endpoint: Option<SocketAddr>,
+    event_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
 ) -> Result<ProxyStart, String> {
     if !policy_uses_proxy(policy) {
         tracing::info!(
@@ -1004,6 +1013,7 @@ async fn start_proxy_for_sandbox(
         inference_endpoint,
         proxy_port,
         connect_attribution.clone(),
+        event_tx,
     )
     .expect("proxy config must exist for proxy-mode policy");
 
@@ -1047,6 +1057,7 @@ fn proxy_config_for_sandbox(
     inference_endpoint: Option<SocketAddr>,
     proxy_port: u16,
     connect_attribution: Option<axis_core::connect_attribution::ConnectAttributionStore>,
+    event_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
 ) -> Option<ProxyConfig> {
     if !policy_uses_proxy(policy) {
         return None;
@@ -1061,6 +1072,7 @@ fn proxy_config_for_sandbox(
         connect_attribution,
         enable_identity_diagnostics: false,
         timing_tx: None,
+        audit_tx: event_tx,
         unauthenticated_loopback: false,
     })
 }
@@ -1572,7 +1584,7 @@ mod tests {
         for mode in [NetworkMode::Block, NetworkMode::Allow] {
             let policy = test_policy(mode);
 
-            assert!(proxy_config_for_sandbox(id, &policy, None, 3128, None).is_none());
+            assert!(proxy_config_for_sandbox(id, &policy, None, 3128, None, None).is_none());
         }
     }
 
@@ -1581,8 +1593,16 @@ mod tests {
         let id = SandboxId::from_str("00000000-0000-4000-8000-000000000001").unwrap();
         let policy = test_policy(NetworkMode::Proxy);
         let inference_endpoint = Some("127.0.0.1:9000".parse().unwrap());
-        let config = proxy_config_for_sandbox(id, &policy, inference_endpoint, 3128, None)
-            .expect("proxy mode should plan a proxy config");
+        let (event_tx, _) = tokio::sync::broadcast::channel(8);
+        let config = proxy_config_for_sandbox(
+            id,
+            &policy,
+            inference_endpoint,
+            3128,
+            None,
+            Some(event_tx.clone()),
+        )
+        .expect("proxy mode should plan a proxy config");
 
         assert_eq!(config.sandbox_id, id);
         assert_eq!(
@@ -1592,6 +1612,12 @@ mod tests {
         assert!(config.enable_leak_detection);
         assert!(!config.unauthenticated_loopback);
         assert_eq!(config.inference_endpoint, inference_endpoint);
+        assert!(
+            config
+                .audit_tx
+                .as_ref()
+                .is_some_and(|configured| configured.same_channel(&event_tx))
+        );
     }
 
     #[tokio::test]
@@ -1601,7 +1627,9 @@ mod tests {
         for mode in [NetworkMode::Block, NetworkMode::Allow] {
             let policy = test_policy(mode);
             let (proxy_addr, proxy_shutdown, connect_attribution, proxy_peer) =
-                start_proxy_for_sandbox(id, &policy, None).await.unwrap();
+                start_proxy_for_sandbox(id, &policy, None, None)
+                    .await
+                    .unwrap();
 
             assert!(proxy_addr.is_none());
             assert!(proxy_shutdown.is_none());

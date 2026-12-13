@@ -1320,6 +1320,7 @@ fn standalone_proxy_config_for_sandbox(
         connect_attribution,
         enable_identity_diagnostics: false,
         timing_tx: None,
+        audit_tx: None,
         unauthenticated_loopback: false,
     })
 }

@@ -6,6 +6,7 @@
 //! Starts a real proxy, sends CONNECT requests, verifies that allowed
 //! hosts get 200 and denied hosts get 403.
 
+use axis_core::audit::EventCategory;
 use axis_core::connect_attribution::{
     ConnectAttributionRecord, ConnectAttributionSource, ConnectAttributionStore,
 };
@@ -105,6 +106,7 @@ async fn start_proxy_with_options(
         connect_attribution,
         enable_identity_diagnostics,
         timing_tx: None,
+        audit_tx: None,
         unauthenticated_loopback: true,
     };
 
@@ -136,6 +138,7 @@ async fn denied_connect_emits_phase_timing_event() {
         connect_attribution: None,
         enable_identity_diagnostics: false,
         timing_tx: Some(timing_tx),
+        audit_tx: None,
         unauthenticated_loopback: true,
     };
     let mut proxy = AxisProxy::new(config).unwrap();
@@ -168,6 +171,78 @@ async fn denied_connect_emits_phase_timing_event() {
 }
 
 #[tokio::test]
+async fn allowed_and_denied_connect_decisions_reach_the_configured_audit_sink() {
+    let policy = Policy::from_yaml(TEST_POLICY).unwrap();
+    let sandbox_id = SandboxId::new();
+    let upstream = start_mock_tcp_server().await;
+    let (audit_tx, mut audit_rx) = tokio::sync::broadcast::channel(8);
+    let config = ProxyConfig {
+        sandbox_id,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        policy,
+        enable_leak_detection: false,
+        inference_endpoint: Some(upstream),
+        connect_attribution: None,
+        enable_identity_diagnostics: false,
+        timing_tx: None,
+        audit_tx: Some(audit_tx),
+        unauthenticated_loopback: true,
+    };
+    let mut proxy = AxisProxy::new(config).unwrap();
+    let addr = proxy.bind().await.unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+
+    let denied = send_connect(addr, "blocked.example.com:443").await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    let denied_event = tokio::time::timeout(std::time::Duration::from_secs(2), audit_rx.recv())
+        .await
+        .unwrap()
+        .expect("denied CONNECT should emit an audit event");
+
+    let allowed = send_connect(addr, "inference.local:443").await;
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    let allowed_event = tokio::time::timeout(std::time::Duration::from_secs(2), audit_rx.recv())
+        .await
+        .unwrap()
+        .expect("allowed CONNECT should emit an audit event");
+    proxy_task.abort();
+
+    assert!(matches!(
+        denied_event.category,
+        EventCategory::NetworkActivity
+    ));
+    assert_eq!(denied_event.sandbox_id, Some(sandbox_id));
+    assert!(
+        denied_event
+            .message
+            .contains("blocked.example.com:443 denied"),
+        "{}",
+        denied_event.message
+    );
+    assert_eq!(denied_event.details["allowed"], false);
+
+    assert!(matches!(
+        allowed_event.category,
+        EventCategory::NetworkActivity
+    ));
+    assert_eq!(allowed_event.sandbox_id, Some(sandbox_id));
+    assert!(
+        allowed_event
+            .message
+            .contains("inference.local:443 allowed"),
+        "{}",
+        allowed_event.message
+    );
+    assert_eq!(allowed_event.details["allowed"], true);
+    assert!(matches!(
+        audit_rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
 async fn host_port_only_denied_connect_skips_identity_attribution() {
     let policy = Policy::from_yaml(TEST_POLICY).unwrap();
     let sandbox_id = SandboxId::new();
@@ -183,6 +258,7 @@ async fn host_port_only_denied_connect_skips_identity_attribution() {
         )),
         enable_identity_diagnostics: false,
         timing_tx: Some(timing_tx),
+        audit_tx: None,
         unauthenticated_loopback: true,
     };
     let mut proxy = AxisProxy::new(config).unwrap();
@@ -223,6 +299,7 @@ async fn host_port_only_allowed_connect_skips_identity_attribution() {
         )),
         enable_identity_diagnostics: false,
         timing_tx: Some(timing_tx),
+        audit_tx: None,
         unauthenticated_loopback: true,
     };
     let mut proxy = AxisProxy::new(config).unwrap();
