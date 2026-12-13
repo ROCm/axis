@@ -40,6 +40,10 @@ type BypassAuditTokens = std::sync::Arc<std::sync::Mutex<HashMap<String, Sandbox
 type SandboxEnv = Vec<(String, String)>;
 type ExecContext = (Policy, PathBuf, SandboxEnv);
 type OutputSubscription = (Vec<Vec<u8>>, tokio::sync::broadcast::Receiver<Vec<u8>>);
+struct ContainedExecCommand {
+    command: String,
+    args: Vec<String>,
+}
 type ProxyStart = (
     Option<SocketAddr>,
     Option<tokio::sync::oneshot::Sender<()>>,
@@ -237,8 +241,7 @@ impl SandboxManager {
             event_tx,
             #[cfg(target_os = "linux")]
             bypass_audit_tokens,
-            command,
-            args,
+            ContainedExecCommand { command, args },
         )
         .await
     }
@@ -856,9 +859,9 @@ async fn run_contained_exec(
     inference_endpoint: Option<SocketAddr>,
     event_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
     #[cfg(target_os = "linux")] bypass_audit_tokens: BypassAuditTokens,
-    command: String,
-    args: Vec<String>,
+    command_line: ContainedExecCommand,
 ) -> Result<i32, String> {
+    let ContainedExecCommand { command, args } = command_line;
     let exec_id = SandboxId::new();
     #[cfg(target_os = "linux")]
     let _bypass_audit_registration = scoped_bypass_audit_token_registration(
