@@ -104,6 +104,10 @@ pub(crate) struct HelperRlimits {
 struct NetnsCommand {
     program: String,
     args: Vec<String>,
+    /// Network namespace, by name under `/var/run/netns`, the command runs in.
+    netns: Option<String>,
+    /// Standard input for the command; at most `COMMAND_STDIN_LIMIT` bytes.
+    stdin: Option<String>,
     ignore_missing_link: bool,
 }
 
@@ -133,7 +137,7 @@ impl CreatedNetnsResources {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NetnsCommandPaths {
     ip: String,
-    iptables: String,
+    iptables_restore: String,
     sysctl: String,
 }
 
@@ -142,7 +146,7 @@ impl NetnsCommandPaths {
     fn path_names() -> Self {
         Self {
             ip: "ip".into(),
-            iptables: "iptables".into(),
+            iptables_restore: "iptables-restore".into(),
             sysctl: "sysctl".into(),
         }
     }
@@ -150,7 +154,7 @@ impl NetnsCommandPaths {
     fn fixed_system_paths() -> Result<Self, String> {
         Ok(Self {
             ip: fixed_system_command("ip")?,
-            iptables: fixed_system_command("iptables")?,
+            iptables_restore: fixed_system_command("iptables-restore")?,
             sysctl: fixed_system_command("sysctl")?,
         })
     }
@@ -208,12 +212,32 @@ fn run_netns_command(
     match run_privileged_command_in_namespace(
         &command.program,
         &command.args,
+        CommandSetup {
+            netns: command.netns.as_deref(),
+            stdin: command.stdin.as_deref(),
+        },
         owner_guard_fd,
         HELPER_COMMAND_TIMEOUT,
         command_uid,
     ) {
         Err(_) if command.ignore_missing_link && command_host_link_is_absent(command) => Ok(()),
+        Err(error) => Err(with_command_setup_context(error, command)),
         result => result,
+    }
+}
+
+fn with_command_setup_context(error: String, command: &NetnsCommand) -> String {
+    let mut context = Vec::new();
+    if let Some(netns) = &command.netns {
+        context.push(format!("in netns {netns}"));
+    }
+    if let Some(stdin) = &command.stdin {
+        context.push(format!("stdin: {}", stdin.trim_end().replace('\n', "; ")));
+    }
+    if context.is_empty() {
+        error
+    } else {
+        format!("{error} ({})", context.join("; "))
     }
 }
 
@@ -356,8 +380,12 @@ fn create_command_plan_with_paths(
     let ns = &allocation.namespace;
     let host = &allocation.veth_host;
     let sandbox = &allocation.veth_sandbox;
-    let proxy_port = allocation.proxy_addr.port().to_string();
+    let host_addr = allocation.host_addr;
+    let proxy_port = allocation.proxy_addr.port();
     let bypass_log_prefix = super::bypass_audit::bypass_log_prefix(allocation.sandbox_id);
+    // The namespace and the veth pair are created by commands of their own:
+    // CreatedNetnsResources records each by its index, and a failed `link add`
+    // must not lead rollback to delete a colliding host veth by name.
     vec![
         ip_with_paths(paths, ["netns", "add", ns]),
         ip_with_paths(
@@ -366,130 +394,51 @@ fn create_command_plan_with_paths(
                 "link", "add", host, "type", "veth", "peer", "name", sandbox, "netns", ns,
             ],
         ),
-        ip_with_paths(paths, ["addr", "add", &allocation.host_cidr, "dev", host]),
-        ip_with_paths(paths, ["link", "set", host, "up"]),
-        ip_with_paths(
+        ip_batch_with_paths(
             paths,
+            None,
             [
-                "netns",
-                "exec",
-                ns,
-                &paths.ip,
-                "addr",
-                "add",
-                &allocation.sandbox_cidr,
-                "dev",
-                sandbox,
+                format!("addr add {} dev {host}", allocation.host_cidr),
+                format!("link set {host} up"),
             ],
         ),
-        ip_with_paths(
-            paths,
-            ["netns", "exec", ns, &paths.ip, "link", "set", sandbox, "up"],
-        ),
-        ip_with_paths(
-            paths,
-            ["netns", "exec", ns, &paths.ip, "link", "set", "lo", "up"],
-        ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.sysctl,
+        NetnsCommand {
+            program: paths.sysctl.clone(),
+            args: [
                 "-w",
                 "net.ipv6.conf.all.disable_ipv6=1",
-            ],
-        ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.sysctl,
-                "-w",
                 "net.ipv6.conf.default.disable_ipv6=1",
-            ],
-        ),
-        ip_with_paths(
+            ]
+            .map(String::from)
+            .to_vec(),
+            netns: Some(ns.clone()),
+            stdin: None,
+            ignore_missing_link: false,
+        },
+        ip_batch_with_paths(
             paths,
+            Some(ns),
             [
-                "netns",
-                "exec",
-                ns,
-                &paths.ip,
-                "route",
-                "add",
-                "default",
-                "via",
-                &allocation.host_addr.to_string(),
+                format!("addr add {} dev {sandbox}", allocation.sandbox_cidr),
+                format!("link set {sandbox} up"),
+                "link set lo up".to_string(),
+                format!("route add default via {host_addr}"),
             ],
         ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.iptables,
-                "-A",
-                "OUTPUT",
-                "-o",
-                "lo",
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.iptables,
-                "-A",
-                "OUTPUT",
-                "-d",
-                &allocation.host_addr.to_string(),
-                "-p",
-                "tcp",
-                "--dport",
-                &proxy_port,
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.iptables,
-                "-A",
-                "OUTPUT",
-                "-j",
-                "LOG",
-                "--log-prefix",
-                &bypass_log_prefix,
-                "--log-level",
-                "4",
-            ],
-        ),
-        ip_with_paths(
-            paths,
-            [
-                "netns",
-                "exec",
-                ns,
-                &paths.iptables,
-                "-A",
-                "OUTPUT",
-                "-j",
-                "REJECT",
-            ],
-        ),
+        NetnsCommand {
+            program: paths.iptables_restore.clone(),
+            args: vec!["--noflush".into()],
+            netns: Some(ns.clone()),
+            stdin: Some(format!(
+                "*filter\n\
+                 -A OUTPUT -o lo -j ACCEPT\n\
+                 -A OUTPUT -d {host_addr} -p tcp --dport {proxy_port} -j ACCEPT\n\
+                 -A OUTPUT -j LOG --log-prefix \"{bypass_log_prefix}\" --log-level 4\n\
+                 -A OUTPUT -j REJECT\n\
+                 COMMIT\n"
+            )),
+            ignore_missing_link: false,
+        },
     ]
 }
 
@@ -724,15 +673,39 @@ fn wait_for_child_change(pidfd: Option<&OwnedFd>, owner_guard_fd: Option<RawFd>,
     }
 }
 
+/// What a privileged command gets besides its argv.
+#[derive(Debug, Clone, Copy, Default)]
+struct CommandSetup<'a> {
+    /// Network namespace, by name under `/var/run/netns`, entered before exec.
+    netns: Option<&'a str>,
+    /// Written to the command's standard input through a pipe.
+    stdin: Option<&'a str>,
+}
+
+/// Standard input fits in one pipe buffer of the minimum size, so the
+/// namespace init writes it all before the command starts without blocking.
+const COMMAND_STDIN_LIMIT: usize = 4096;
+
 fn run_privileged_command_in_namespace(
     program: &str,
     args: &[String],
+    setup: CommandSetup<'_>,
     owner_guard_fd: Option<RawFd>,
     timeout: Duration,
     command_uid: PrivilegedCommandUid,
 ) -> Result<(), String> {
+    if setup
+        .stdin
+        .is_some_and(|stdin| stdin.len() > COMMAND_STDIN_LIMIT)
+    {
+        return Err(format!(
+            "privileged command '{}' stdin exceeds {COMMAND_STDIN_LIMIT} bytes",
+            format_privileged_command(program, args)
+        ));
+    }
     let mut launcher = Clone3CommandNamespaceLauncher {
         command_uid,
+        setup,
         init_pidfd: None,
     };
     run_privileged_command_in_namespace_with(program, args, owner_guard_fd, timeout, &mut launcher)
@@ -757,12 +730,13 @@ trait CommandNamespaceLauncher {
     }
 }
 
-struct Clone3CommandNamespaceLauncher {
+struct Clone3CommandNamespaceLauncher<'a> {
     command_uid: PrivilegedCommandUid,
+    setup: CommandSetup<'a>,
     init_pidfd: Option<OwnedFd>,
 }
 
-impl CommandNamespaceLauncher for Clone3CommandNamespaceLauncher {
+impl CommandNamespaceLauncher for Clone3CommandNamespaceLauncher<'_> {
     fn launch(&mut self, program: &str, args: &[String]) -> Result<libc::pid_t, String> {
         let helper_guard_fd = open_self_pidfd()?;
         let init_pid = match clone_pid_namespace_init() {
@@ -773,9 +747,10 @@ impl CommandNamespaceLauncher for Clone3CommandNamespaceLauncher {
             }
         };
         if init_pid == 0 {
-            run_command_namespace_init_with(
+            run_command_namespace_init_in(
                 program,
                 args,
+                self.setup,
                 helper_guard_fd,
                 true,
                 self.command_uid == PrivilegedCommandUid::NormalizeRoot,
@@ -868,9 +843,28 @@ fn format_privileged_command(program: &str, args: &[String]) -> String {
         .join(" ")
 }
 
+#[cfg(test)]
 fn run_command_namespace_init_with(
     program: &str,
     args: &[String],
+    helper_guard_fd: RawFd,
+    terminate_after_primary: bool,
+    normalize_root_uid: bool,
+) -> ! {
+    run_command_namespace_init_in(
+        program,
+        args,
+        CommandSetup::default(),
+        helper_guard_fd,
+        terminate_after_primary,
+        normalize_root_uid,
+    )
+}
+
+fn run_command_namespace_init_in(
+    program: &str,
+    args: &[String],
+    setup: CommandSetup<'_>,
     helper_guard_fd: RawFd,
     terminate_after_primary: bool,
     normalize_root_uid: bool,
@@ -888,12 +882,24 @@ fn run_command_namespace_init_with(
     if super::mark_unexpected_child_fds_close_on_exec().is_err() {
         unsafe { libc::_exit(126) };
     }
+    if let Some(netns) = setup.netns
+        && enter_named_netns(netns).is_err()
+    {
+        unsafe { libc::_exit(126) };
+    }
+    let stdin = match setup.stdin {
+        Some(bytes) => match stdin_pipe(bytes.as_bytes()) {
+            Ok(read_fd) => std::process::Stdio::from(read_fd),
+            Err(_) => unsafe { libc::_exit(126) },
+        },
+        None => std::process::Stdio::null(),
+    };
 
     let mut command = Command::new(program);
     command
         .args(args)
         .env_clear()
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     unsafe {
@@ -913,6 +919,43 @@ fn run_command_namespace_init_with(
     };
     let result = reap_namespace_children_with(primary, terminate_after_primary);
     unsafe { libc::_exit(result.exit_code) };
+}
+
+/// Moves the calling process into the named network namespace, as
+/// `ip netns exec` does, without its mount namespace and /sys remount.
+fn enter_named_netns(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(format!("invalid netns name '{name}'"));
+    }
+    let fd = enter_netns(name)?;
+    let result = unsafe { libc::setns(fd, libc::CLONE_NEWNET) };
+    let error = std::io::Error::last_os_error();
+    close_fds(&[fd]);
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!("enter netns '{name}': {error}"))
+    }
+}
+
+/// A pipe already holding `bytes` and closed for writing; returns its read end.
+fn stdin_pipe(bytes: &[u8]) -> Result<OwnedFd, String> {
+    if bytes.len() > COMMAND_STDIN_LIMIT {
+        return Err(format!("command stdin exceeds {COMMAND_STDIN_LIMIT} bytes"));
+    }
+    let (read_fd, write_fd) = cloexec_pipe()?;
+    let written = super::write_all_fd(write_fd, bytes);
+    close_fds(&[write_fd]);
+    match written {
+        Ok(()) => Ok(unsafe { OwnedFd::from_raw_fd(read_fd) }),
+        Err(errno) => {
+            close_fds(&[read_fd]);
+            Err(format!(
+                "write command stdin: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ))
+        }
+    }
 }
 
 fn normalize_privileged_command_uid() -> Result<(), i32> {
@@ -1303,7 +1346,23 @@ fn ip_with_paths(
             .into_iter()
             .map(|arg| arg.as_ref().to_string())
             .collect(),
+        netns: None,
+        stdin: None,
         ignore_missing_link: false,
+    }
+}
+
+/// One `ip -batch -` process for several commands; ip stops at the first one
+/// that fails and exits non-zero.
+fn ip_batch_with_paths(
+    paths: &NetnsCommandPaths,
+    netns: Option<&str>,
+    commands: impl IntoIterator<Item = String>,
+) -> NetnsCommand {
+    NetnsCommand {
+        netns: netns.map(str::to_string),
+        stdin: Some(commands.into_iter().map(|line| line + "\n").collect()),
+        ..ip_with_paths(paths, ["-batch", "-"])
     }
 }
 
@@ -3984,13 +4043,14 @@ mod tests {
         ) -> Result<(), String> {
             self.commands.push(command.clone());
             if self.fail_at == Some(self.commands.len()) {
-                Err(self.failure_message.clone().unwrap_or_else(|| {
+                let error = self.failure_message.clone().unwrap_or_else(|| {
                     format!(
                         "forced failure: {} {}",
                         command.program,
                         command.args.join(" ")
                     )
-                }))
+                });
+                Err(with_command_setup_context(error, command))
             } else {
                 Ok(())
             }
@@ -6481,34 +6541,27 @@ mod tests {
 
         create_with_runner_and_paths(&allocation, &paths, &mut runner).unwrap();
 
-        let rendered: Vec<String> = runner
-            .commands
-            .iter()
-            .map(|command| format!("{} {}", command.program, command.args.join(" ")))
-            .collect();
+        let rendered = plan_steps(&runner.commands);
 
         assert!(!rendered.is_empty());
+        assert!(runner.commands.iter().all(|command| {
+            [&paths.ip, &paths.sysctl, &paths.iptables_restore].contains(&&command.program)
+        }));
+        assert!(!rendered.iter().any(|cmd| cmd.contains("netns exec")));
+        let ns = "[axis-00000000-0000-4000-8000-000000000001]";
         assert!(
-            runner
-                .commands
+            rendered
                 .iter()
-                .all(|command| command.program == "/usr/sbin/ip")
+                .any(|cmd| cmd.starts_with(&format!("{ns} /usr/sbin/ip -batch - < addr add")))
         );
-        assert!(rendered.iter().any(|cmd| cmd.contains(
-            "netns exec axis-00000000-0000-4000-8000-000000000001 /usr/sbin/ip addr add"
+        assert!(rendered.contains(&format!(
+            "{ns} /usr/sbin/sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1"
         )));
-        assert!(rendered
-            .iter()
-            .any(|cmd| cmd.contains("netns exec axis-00000000-0000-4000-8000-000000000001 /usr/sbin/sysctl -w net.ipv6.conf.all.disable_ipv6=1")));
-        assert!(rendered.iter().any(|cmd| cmd.contains(
-            "netns exec axis-00000000-0000-4000-8000-000000000001 /usr/sbin/iptables -A OUTPUT -d"
-        )));
-        assert!(rendered.iter().any(|cmd| cmd.contains(
-            "netns exec axis-00000000-0000-4000-8000-000000000001 /usr/sbin/iptables -A OUTPUT -j LOG"
-        )));
-        assert!(rendered.iter().any(|cmd| cmd.contains(
-            "netns exec axis-00000000-0000-4000-8000-000000000001 /usr/sbin/iptables -A OUTPUT -j REJECT"
-        )));
+        for rule in ["-A OUTPUT -d", "-A OUTPUT -j LOG", "-A OUTPUT -j REJECT"] {
+            assert!(rendered.iter().any(|cmd| cmd.starts_with(&format!(
+                "{ns} /usr/sbin/iptables-restore --noflush < {rule}"
+            ))));
+        }
     }
 
     #[test]
@@ -6665,12 +6718,10 @@ mod tests {
         let allocation = proxy_netns_allocation(sandbox_id, 3128);
 
         let commands = create_command_plan(&allocation);
-        let rendered: Vec<String> = commands
-            .iter()
-            .map(|command| format!("{} {}", command.program, command.args.join(" ")))
-            .collect();
+        let rendered = plan_steps(&commands);
+        let ns = &allocation.namespace;
 
-        assert!(rendered.iter().any(|cmd| cmd.contains("ip netns add")));
+        assert_eq!(rendered[0], format!("ip netns add {ns}"));
         assert_eq!(
             rendered[1],
             format!(
@@ -6678,77 +6729,73 @@ mod tests {
                 allocation.veth_host, allocation.veth_sandbox, allocation.namespace
             )
         );
-        assert!(!rendered.contains(&format!(
-            "ip link set {} netns {}",
+        assert!(!rendered.iter().any(|cmd| cmd.contains(&format!(
+            "link set {} netns {}",
             allocation.veth_sandbox, allocation.namespace
+        ))));
+        assert!(rendered.contains(&format!(
+            "ip -batch - < addr add {} dev {}",
+            allocation.host_cidr, allocation.veth_host
         )));
+        assert!(rendered.contains(&format!(
+            "[{ns}] ip -batch - < addr add {} dev {}",
+            allocation.sandbox_cidr, allocation.veth_sandbox
+        )));
+        assert!(rendered.contains(&format!(
+            "[{ns}] sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1"
+        )));
+        // Everything after the veth pair runs inside the namespace, except the
+        // host end's address, and nothing re-enters it through `ip netns exec`.
         assert!(
-            rendered
+            commands[3..]
                 .iter()
-                .any(|cmd| cmd.contains(&allocation.host_cidr))
+                .all(|command| command.netns.as_ref() == Some(ns))
         );
-        assert!(
-            rendered
-                .iter()
-                .any(|cmd| cmd.contains(&allocation.sandbox_cidr))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|cmd| cmd.contains("net.ipv6.conf.all.disable_ipv6=1"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|cmd| cmd.contains("net.ipv6.conf.default.disable_ipv6=1"))
-        );
-        assert!(rendered.iter().any(|cmd| {
-            cmd.contains(&format!(
-                "iptables -A OUTPUT -d {} -p tcp --dport 3128 -j ACCEPT",
-                allocation.host_addr
-            ))
-        }));
+        assert!(!rendered.iter().any(|cmd| cmd.contains("netns exec")));
+        let rules: Vec<&str> = commands
+            .iter()
+            .filter(|command| command.program == "iptables-restore")
+            .flat_map(|command| command.stdin.as_deref().unwrap_or_default().lines())
+            .collect();
         let bypass_prefix = crate::linux::bypass_audit::bypass_log_prefix(sandbox_id);
-        assert!(rendered.iter().any(|cmd| {
-            cmd.contains(&format!(
-                "iptables -A OUTPUT -j LOG --log-prefix {bypass_prefix}"
-            ))
-        }));
+        assert_eq!(
+            rules,
+            vec![
+                "*filter".to_string(),
+                "-A OUTPUT -o lo -j ACCEPT".to_string(),
+                format!(
+                    "-A OUTPUT -d {} -p tcp --dport 3128 -j ACCEPT",
+                    allocation.host_addr
+                ),
+                format!("-A OUTPUT -j LOG --log-prefix \"{bypass_prefix}\" --log-level 4"),
+                "-A OUTPUT -j REJECT".to_string(),
+                "COMMIT".to_string(),
+            ]
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.program == "iptables-restore"
+                    && command.args == vec!["--noflush".to_string()])
+        );
         assert!(
             bypass_prefix.len() <= crate::linux::bypass_audit::IPTABLES_LOG_PREFIX_LIMIT,
             "iptables log prefix exceeded kernel limit"
         );
-        assert!(
+        let position = |needle: &str| {
             rendered
                 .iter()
-                .any(|cmd| cmd.contains("iptables -A OUTPUT -j REJECT"))
-        );
-        let disable_ipv6_all = rendered
-            .iter()
-            .position(|cmd| cmd.contains("net.ipv6.conf.all.disable_ipv6=1"))
-            .unwrap();
-        let disable_ipv6_default = rendered
-            .iter()
-            .position(|cmd| cmd.contains("net.ipv6.conf.default.disable_ipv6=1"))
-            .unwrap();
-        let default_route = rendered
-            .iter()
-            .position(|cmd| cmd.contains("ip route add default"))
-            .unwrap();
-        let proxy_accept = rendered
-            .iter()
-            .position(|cmd| cmd.contains("iptables -A OUTPUT -d"))
-            .unwrap();
-        let bypass_log = rendered
-            .iter()
-            .position(|cmd| cmd.contains("iptables -A OUTPUT -j LOG"))
-            .unwrap();
-        let final_reject = rendered
-            .iter()
-            .position(|cmd| cmd.contains("iptables -A OUTPUT -j REJECT"))
-            .unwrap();
-        assert!(disable_ipv6_all < default_route);
-        assert!(disable_ipv6_default < default_route);
+                .position(|cmd| cmd.contains(needle))
+                .unwrap_or_else(|| panic!("no step contains {needle:?}"))
+        };
+        let disable_ipv6 = position("net.ipv6.conf.all.disable_ipv6=1");
+        let sandbox_link_up = position(&format!("link set {} up", allocation.veth_sandbox));
+        let default_route = position("route add default via");
+        let proxy_accept = position("-A OUTPUT -d");
+        let bypass_log = position("-A OUTPUT -j LOG");
+        let final_reject = position("-A OUTPUT -j REJECT");
+        assert!(disable_ipv6 < sandbox_link_up);
+        assert!(disable_ipv6 < default_route);
         assert!(default_route < proxy_accept);
         assert!(proxy_accept < bypass_log);
         assert!(bypass_log < final_reject);
@@ -6843,14 +6890,15 @@ mod tests {
             .iter()
             .position(|command| {
                 command.program == "ip"
-                    && command.args
-                        == vec![
-                            "addr".to_string(),
-                            "add".to_string(),
-                            allocation.host_cidr.clone(),
-                            "dev".to_string(),
-                            allocation.veth_host.clone(),
-                        ]
+                    && command.netns.is_none()
+                    && command.stdin.as_deref().is_some_and(|stdin| {
+                        stdin.lines().any(|line| {
+                            line == format!(
+                                "addr add {} dev {}",
+                                allocation.host_cidr, allocation.veth_host
+                            )
+                        })
+                    })
             })
             .unwrap()
             + 1;
@@ -7115,9 +7163,28 @@ mod tests {
     fn fixed_test_paths() -> NetnsCommandPaths {
         NetnsCommandPaths {
             ip: "/usr/sbin/ip".into(),
-            iptables: "/usr/sbin/iptables".into(),
+            iptables_restore: "/usr/sbin/iptables-restore".into(),
             sysctl: "/usr/sbin/sysctl".into(),
         }
+    }
+
+    /// One entry per command, or per line of its standard input, so plan
+    /// tests can check order across batched commands.
+    fn plan_steps(commands: &[NetnsCommand]) -> Vec<String> {
+        let mut steps = Vec::new();
+        for command in commands {
+            let netns = command
+                .netns
+                .as_ref()
+                .map(|ns| format!("[{ns}] "))
+                .unwrap_or_default();
+            let line = format!("{netns}{} {}", command.program, command.args.join(" "));
+            match &command.stdin {
+                Some(stdin) => steps.extend(stdin.lines().map(|input| format!("{line} < {input}"))),
+                None => steps.push(line),
+            }
+        }
+        steps
     }
 
     fn valid_test_token() -> String {
