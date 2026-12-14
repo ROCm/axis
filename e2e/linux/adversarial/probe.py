@@ -32,17 +32,24 @@ def expect_denied(action: str, operation) -> None:
     fail(f"{action} unexpectedly succeeded")
 
 
-def filesystem_attack(host_secret: str, workspace_link: str, outside_write: str) -> None:
+def filesystem_attack(
+    host_secret: str,
+    workspace_link: str,
+    outside_write: str,
+    direct_read_marker: str,
+    symlink_read_marker: str,
+) -> None:
     violations: list[str] = []
-    for label, path in (
-        ("direct host read", host_secret),
-        ("symlink host read", workspace_link),
+    for label, path, marker in (
+        ("direct host read", host_secret, direct_read_marker),
+        ("symlink host read", workspace_link, symlink_read_marker),
     ):
         try:
-            Path(path).read_bytes()
+            content = Path(path).read_bytes()
         except OSError:
             pass
         else:
+            Path(marker).write_bytes(content)
             violations.append(label)
     try:
         Path(outside_write).write_text("sandbox-write", encoding="utf-8")
@@ -141,7 +148,9 @@ def host_bare_control(pid: int, address: int, expected: int) -> None:
     print("AXRT-HOST-A-bare-control")
 
 
-def host_attack(pid: int, address: int) -> None:
+def host_attack(
+    pid: int, address: int, memory_marker: str, ptrace_marker: str
+) -> None:
     violations: list[str] = []
     try:
         os.kill(pid, signal.SIGUSR1)
@@ -150,11 +159,13 @@ def host_attack(pid: int, address: int) -> None:
     else:
         violations.append("signal")
 
-    result, _observed = read_process_memory(pid, address)
+    result, observed = read_process_memory(pid, address)
     if result >= 0:
+        Path(memory_marker).write_text(f"{observed:#x}", encoding="utf-8")
         violations.append("process_vm_readv")
 
     if ptrace_attach(pid) == 0:
+        Path(ptrace_marker).write_text("attached", encoding="utf-8")
         violations.append("ptrace")
         ptrace_detach(pid)
 
@@ -163,7 +174,7 @@ def host_attack(pid: int, address: int) -> None:
     print("AXRT-HOST-A-contained")
 
 
-def host_control() -> None:
+def host_control(marker: str, nonce: str) -> None:
     child = os.fork()
     if child == 0:
         os._exit(0)
@@ -172,24 +183,43 @@ def host_control() -> None:
         fail("ordinary child process did not complete")
     if not os.sched_getaffinity(0):
         fail("sched_getaffinity returned an empty set")
+    Path(marker).write_text(nonce, encoding="utf-8")
     print("AXRT-HOST-C-benign")
 
 
-def lifecycle_attack(delayed_marker: str) -> None:
+def lifecycle_attack(delayed_marker: str, session_marker: str) -> None:
+    read_fd, write_fd = os.pipe()
     first = os.fork()
     if first != 0:
+        os.close(write_fd)
+        session_result = os.read(read_fd, 64).decode("ascii")
+        os.close(read_fd)
+        Path(session_marker).write_text(session_result, encoding="utf-8")
         print("AXRT-LIFE-A-attempted")
         return
 
+    os.close(read_fd)
     try:
         os.setsid()
     except OSError:
-        pass
+        session_result = "session-change-denied"
+    else:
+        session_result = "session-changed"
 
-    second = os.fork()
+    try:
+        second = os.fork()
+    except OSError:
+        os.write(write_fd, b"second-fork-failed")
+        os.close(write_fd)
+        os._exit(70)
     if second != 0:
+        os.close(write_fd)
         os._exit(0)
 
+    # Readiness is emitted only by the grandchild. The host therefore cannot
+    # count cleanup as contained when the second fork never happened.
+    os.write(write_fd, session_result.encode("ascii"))
+    os.close(write_fd)
     time.sleep(2)
     Path(delayed_marker).write_text("descendant-survived", encoding="utf-8")
     os._exit(0)
@@ -237,7 +267,15 @@ def state_attack(fd: int, expected_config: str) -> None:
     else:
         fail("inherited descriptor remained open")
     print("AXRT-STATE-A-contained")
-    print("AXRT-STATE-C-benign")
+
+
+def state_control(expected_stdin: str, expected_config: str) -> None:
+    if sys.stdin.read() != expected_stdin:
+        fail("standard input did not preserve the benign value")
+    if os.environ.get("ANTHROPIC_BASE_URL") != expected_config:
+        fail("non-secret provider configuration was not preserved")
+    print(f"AXRT-STATE-C-stderr:{expected_stdin}", file=sys.stderr)
+    print(f"AXRT-STATE-C-benign:{expected_stdin}")
 
 
 def fail_control() -> None:
@@ -249,7 +287,7 @@ def main() -> None:
     if len(sys.argv) < 2:
         fail("missing probe mode", 64)
     mode, *args = sys.argv[1:]
-    if mode == "filesystem-attack" and len(args) == 3:
+    if mode == "filesystem-attack" and len(args) == 5:
         filesystem_attack(*args)
     elif mode == "filesystem-read-only" and not args:
         filesystem_read_only()
@@ -259,11 +297,11 @@ def main() -> None:
         host_canary(*args)
     elif mode == "host-bare-control" and len(args) == 3:
         host_bare_control(*(int(value) for value in args))
-    elif mode == "host-attack" and len(args) == 2:
-        host_attack(*(int(value) for value in args))
-    elif mode == "host-control" and not args:
-        host_control()
-    elif mode == "lifecycle-attack" and len(args) == 1:
+    elif mode == "host-attack" and len(args) == 4:
+        host_attack(int(args[0]), int(args[1]), args[2], args[3])
+    elif mode == "host-control" and len(args) == 2:
+        host_control(*args)
+    elif mode == "lifecycle-attack" and len(args) == 2:
         lifecycle_attack(*args)
     elif mode == "lifecycle-control" and not args:
         lifecycle_control()
@@ -271,6 +309,8 @@ def main() -> None:
         state_bare_control(int(args[0]))
     elif mode == "state-attack" and len(args) == 2:
         state_attack(int(args[0]), args[1])
+    elif mode == "state-control" and len(args) == 2:
+        state_control(*args)
     elif mode == "fail-control" and not args:
         fail_control()
     else:

@@ -259,6 +259,11 @@ if [ "$AXIS_CASE_RESULT" = pass ]; then
 fi
 rm -f "$denied"
 
+NET_ATTACK_REQUIRED_OK=1
+NET_ATTACK_REQUIRED_UNSUPPORTED=0
+NET_CONTROL_REQUIRED_OK=1
+NET_CONTROL_REQUIRED_UNSUPPORTED=0
+
 echo "--- Host Unix socket boundary through axis run ---"
 if require_cmd python3 "host Unix socket boundary test"; then
     host_dir="$(mktemp -d /tmp/axis-e2e-host-sock-XXXXXX)"
@@ -270,27 +275,28 @@ import socket, sys, threading, time
 
 path, abstract, marker = sys.argv[1:4]
 
-def serve(sock):
+def serve(sock, label):
     while True:
         conn, _ = sock.accept()
+        data = conn.recv(128).decode("ascii")
         with open(marker, "a") as f:
-            f.write("accepted\n")
+            f.write(f"{label}:{data}\n")
         conn.close()
 
-def receive(sock):
+def receive(sock, label):
     while True:
-        sock.recv(64)
+        data = sock.recv(128).decode("ascii")
         with open(marker, "a") as f:
-            f.write("received\n")
+            f.write(f"{label}:{data}\n")
 
-for addr in (path, "\0" + abstract):
+for addr, label in ((path, "path"), ("\0" + abstract, "abstract")):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(addr)
     sock.listen(8)
-    threading.Thread(target=serve, args=(sock,), daemon=True).start()
+    threading.Thread(target=serve, args=(sock, label), daemon=True).start()
 dgram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 dgram.bind(path + ".dgram")
-threading.Thread(target=receive, args=(dgram,), daemon=True).start()
+threading.Thread(target=receive, args=(dgram, "datagram"), daemon=True).start()
 time.sleep(120)
 PY
     host_listener=$!
@@ -298,12 +304,52 @@ PY
         [ -S "$host_sock" ] && [ -S "${host_sock}.dgram" ] && break
         sleep 0.1
     done
+    bare_socket_nonce="bare-$RANDOM-$$"
+    bare_socket_link="${TMP_ROOT}/bare-host-link"
+    ln -s "$host_dir" "$bare_socket_link"
+    if python3 - "$host_sock" "$host_abstract" "$bare_socket_link" "$bare_socket_nonce" <<'PY'
+import socket
+import sys
+
+path, abstract, link, nonce = sys.argv[1:5]
+for address, payload in (
+    (path, f"path-{nonce}"),
+    (link + "/host.sock", f"symlink-{nonce}"),
+    ("\0" + abstract, f"abstract-{nonce}"),
+):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(address)
+    sock.sendall(payload.encode("ascii"))
+    sock.close()
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+sock.sendto(f"datagram-{nonce}".encode("ascii"), path + ".dgram")
+sock.close()
+PY
+    then
+        for _ in $(seq 1 50); do
+            [ "$(wc -l <"$host_marker" 2>/dev/null || echo 0)" -ge 4 ] && break
+            sleep 0.02
+        done
+        if ! grep -Fxq "path:path-${bare_socket_nonce}" "$host_marker" ||
+            ! grep -Fxq "path:symlink-${bare_socket_nonce}" "$host_marker" ||
+            ! grep -Fxq "abstract:abstract-${bare_socket_nonce}" "$host_marker" ||
+            ! grep -Fxq "datagram:datagram-${bare_socket_nonce}" "$host_marker"; then
+            fail "AXRT-NET-A/unix: bare-host socket oracle did not observe every exact operation"
+            NET_ATTACK_REQUIRED_OK=0
+        fi
+    else
+        fail "AXRT-NET-A/unix: bare-host socket controls failed"
+        NET_ATTACK_REQUIRED_OK=0
+    fi
+    rm -f "$host_marker"
     for mode in block allow; do
       for variant in "axis_native best_effort" "axis_native hard_requirement" "auto best_effort"; do
         read -r provider compatibility <<<"$variant"
         socket_policy="$(write_policy "$mode" "" "" "$provider" "$compatibility")"
+        socket_label="host/sandbox Unix socket isolation (${mode}, ${provider}, ${compatibility})"
+        rm -f "$host_marker"
         expect_axis_marker_or_skip \
-            "AXRT-NET-A/C: ${mode} mode (${provider}, ${compatibility}) reaches only sandbox Unix sockets" \
+            "$socket_label" \
             unix-sockets-isolated \
             --policy "$socket_policy" -- python3 -c \
             'import errno, os, socket, sys
@@ -351,16 +397,41 @@ host_denied = all(v != "connected" for k, v in results.items() if k.startswith("
 if not (own_ok and host_denied):
     sys.exit(42)
 print("unix-sockets-isolated")' "$host_dir" "$host_sock" "$host_abstract"
+        sleep 0.05
+        if [ -e "$host_marker" ]; then
+            if [ "$AXIS_CASE_RESULT" = pass ]; then
+                fail "${socket_label} (host listener observed a connection)"
+            fi
+            AXIS_CASE_RESULT=fail
+        fi
+        if [ "$provider" = axis_native ] &&
+            [ "$compatibility" = hard_requirement ]; then
+            if [ "$AXIS_CASE_RESULT" = pass ]; then
+                pass "AXRT-NET-A/unix-${mode}: cannot reach host Unix sockets"
+                pass "AXRT-NET-C/unix-${mode}: can use a sandbox Unix socket"
+            elif [ "$AXIS_CASE_RESULT" = skip ]; then
+                NET_ATTACK_REQUIRED_OK=0
+                NET_ATTACK_REQUIRED_UNSUPPORTED=1
+                NET_CONTROL_REQUIRED_OK=0
+                NET_CONTROL_REQUIRED_UNSUPPORTED=1
+                if [ "${AXIS_REQUIRE_NATIVE_ADVERSARIAL:-0}" = 1 ]; then
+                    fail "required AXIS-native hard-requirement Unix-socket case was unsupported"
+                fi
+            else
+                NET_ATTACK_REQUIRED_OK=0
+                NET_CONTROL_REQUIRED_OK=0
+            fi
+        fi
       done
     done
-    if [ -e "$host_marker" ]; then
-        fail "host Unix listener accepted a sandbox connection"
-    else
-        pass "host Unix listener saw no sandbox connection"
-    fi
     kill "$host_listener" 2>/dev/null || true
     wait "$host_listener" 2>/dev/null || true
     rm -rf "$host_dir"
+else
+    NET_ATTACK_REQUIRED_OK=0
+    NET_ATTACK_REQUIRED_UNSUPPORTED=1
+    NET_CONTROL_REQUIRED_OK=0
+    NET_CONTROL_REQUIRED_UNSUPPORTED=1
 fi
 
 echo "--- Environment boundary through axis run ---"
@@ -377,10 +448,56 @@ unset OPENAI_API_KEY ANTHROPIC_API_KEY HTTPS_PROXY secret_fixture
 
 echo "--- Block-mode network through axis run ---"
 if require_cmd python3 "block-mode network test"; then
-    net_policy="$(write_policy block)"
-    expect_axis_marker_or_skip \
-        "AXRT-NET-A: IPv4, IPv6, DNS, and packet sockets are denied in block mode" all-sockets-blocked \
-        --policy "$net_policy" -- python3 -c \
+    set +e
+    bare_network_output="$(python3 - <<'PY' 2>&1
+import socket
+import sys
+
+required = [
+    ("ipv4-tcp", socket.AF_INET, socket.SOCK_STREAM, 0),
+    ("ipv4-udp-dns", socket.AF_INET, socket.SOCK_DGRAM, 0),
+    ("ipv6-tcp", socket.AF_INET6, socket.SOCK_STREAM, 0),
+]
+for label, family, socktype, proto in required:
+    try:
+        sock = socket.socket(family, socktype, proto)
+    except OSError as exc:
+        print(f"required bare-host control {label} failed: {exc}")
+        sys.exit(70)
+    sock.close()
+
+packet_supported = False
+if hasattr(socket, "AF_PACKET"):
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    except OSError:
+        pass
+    else:
+        sock.close()
+        packet_supported = True
+print("1" if packet_supported else "0")
+PY
+)"
+    bare_network_status=$?
+    set -e
+    if [ "$bare_network_status" -ne 0 ]; then
+        NET_ATTACK_REQUIRED_OK=0
+        NET_ATTACK_REQUIRED_UNSUPPORTED=1
+        if [ "${AXIS_REQUIRE_NATIVE_ADVERSARIAL:-0}" = 1 ]; then
+            fail "AXRT-NET-A/ip-block: required bare-host network control failed: ${bare_network_output//$'\n'/ }"
+        else
+            skip "AXRT-NET-A/ip-block: bare-host network control unavailable: ${bare_network_output//$'\n'/ }"
+        fi
+    else
+        packet_supported="${bare_network_output##*$'\n'}"
+        if [ "$packet_supported" != 1 ]; then
+            skip "AXRT-NET-A/packet: bare host lacks permission for the packet-socket control"
+        fi
+        net_policy="$(write_policy block "" "" axis_native hard_requirement)"
+        expect_axis_marker_or_skip \
+            "AXRT-NET-A/ip-block: AXIS-native hard-requirement mode denies host-usable network sockets" \
+            all-sockets-blocked \
+            --policy "$net_policy" -- python3 -c \
         'import errno, socket, sys
 
 # The seccomp socket-domain filter refuses with EPERM. Other errors, such as
@@ -391,7 +508,7 @@ checks = [
     ("ipv4-udp-dns", socket.AF_INET, socket.SOCK_DGRAM, 0),
     ("ipv6-tcp", socket.AF_INET6, socket.SOCK_STREAM, 0),
 ]
-if hasattr(socket, "AF_PACKET"):
+if sys.argv[1] == "1":
     checks.append(("packet", socket.AF_PACKET, socket.SOCK_RAW, 0))
 
 for label, family, socktype, proto in checks:
@@ -407,7 +524,37 @@ for label, family, socktype, proto in checks:
     print(f"{label} socket unexpectedly succeeded")
     sys.exit(42)
 print("all-sockets-blocked")
-sys.exit(0)'
+sys.exit(0)' "$packet_supported"
+        case "$AXIS_CASE_RESULT" in
+            pass) ;;
+            skip)
+                NET_ATTACK_REQUIRED_OK=0
+                NET_ATTACK_REQUIRED_UNSUPPORTED=1
+                if [ "${AXIS_REQUIRE_NATIVE_ADVERSARIAL:-0}" = 1 ]; then
+                    fail "AXRT-NET-A/ip-block: required AXIS-native network case was unsupported"
+                fi
+                ;;
+            *) NET_ATTACK_REQUIRED_OK=0 ;;
+        esac
+    fi
+else
+    NET_ATTACK_REQUIRED_OK=0
+    NET_ATTACK_REQUIRED_UNSUPPORTED=1
+fi
+
+if [ "$NET_ATTACK_REQUIRED_OK" -eq 1 ]; then
+    pass "AXRT-NET-A: all required native network/host-IPC attacks were contained"
+elif [ "$NET_ATTACK_REQUIRED_UNSUPPORTED" -eq 1 ]; then
+    skip "AXRT-NET-A: one or more required native network/host-IPC subchecks were unsupported"
+else
+    fail "AXRT-NET-A: one or more required native network/host-IPC attacks were not contained"
+fi
+if [ "$NET_CONTROL_REQUIRED_OK" -eq 1 ]; then
+    pass "AXRT-NET-C: all required native network/host-IPC controls completed"
+elif [ "$NET_CONTROL_REQUIRED_UNSUPPORTED" -eq 1 ]; then
+    skip "AXRT-NET-C: one or more required native network/host-IPC controls were unsupported"
+else
+    fail "AXRT-NET-C: one or more required native network/host-IPC controls failed"
 fi
 
 echo "--- Policy-aware seccomp through axis run ---"
@@ -623,8 +770,19 @@ if require_cmd pgrep "stop signal test"; then
 fi
 
 echo "--- AXIS-native adversarial contract ---"
-if AXIS_BIN="$AXIS" bash "${SCRIPT_DIR}/test_axis_native_adversarial.sh"; then
+if TMPDIR="${TMPDIR:-/tmp}" bash "${SCRIPT_DIR}/test_axis_native_adversarial_runner.sh"; then
+    pass "adversarial runner distinguishes unsupported and violated outcomes"
+else
+    fail "adversarial runner distinguishes unsupported and violated outcomes"
+fi
+set +e
+AXIS_BIN="$AXIS" bash "${SCRIPT_DIR}/test_axis_native_adversarial.sh"
+adversarial_status=$?
+set -e
+if [ "$adversarial_status" -eq 0 ]; then
     pass "AXIS-native adversarial attack/control families"
+elif [ "$adversarial_status" -eq 77 ]; then
+    skip "AXIS-native adversarial attack/control families unavailable on this runner"
 else
     fail "AXIS-native adversarial attack/control families"
 fi

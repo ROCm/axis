@@ -11,7 +11,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PROBE="${SCRIPT_DIR}/adversarial/probe.py"
 AXIS="${AXIS_BIN:-${1:-${REPO_ROOT}/target/release/axis}}"
-if [ ! -x "$AXIS" ] && [ -x "${REPO_ROOT}/target/debug/axis" ]; then
+if [ ! -x "$AXIS" ] && [ -z "${AXIS_BIN:-}" ] &&
+    [ -x "${REPO_ROOT}/target/debug/axis" ]; then
     AXIS="${REPO_ROOT}/target/debug/axis"
 fi
 if [ -x "$AXIS" ]; then
@@ -29,6 +30,7 @@ INFRA_ERROR=0
 AXIS_STATUS=0
 AXIS_OUTPUT=""
 AXIS_CASE_DIR=""
+AXIS_PAYLOAD_STARTED=0
 
 cleanup() {
     if [ -n "$CANARY_PID" ]; then
@@ -55,13 +57,31 @@ record() {
     printf '  %-20s %s: %s\n' "$outcome" "$id" "$detail"
 }
 
-capability_unavailable() {
+capability_unavailable_text() {
     local output="$1"
     grep -Fq "seccomp: seccomp is unavailable" <<<"$output" ||
         grep -Fq "filesystem: Landlock unavailable" <<<"$output" ||
         grep -Fq "Landlock ABI" <<<"$output" ||
         grep -Fq "cannot enforce the AXIS filesystem contract" <<<"$output" ||
         grep -Fq "bwrap: setting up uid map: Permission denied" <<<"$output"
+}
+
+unsupported_prespawn() {
+    [ "$AXIS_STATUS" -eq 125 ] &&
+        [ "$AXIS_PAYLOAD_STARTED" -eq 0 ] &&
+        capability_unavailable_text "$AXIS_OUTPUT"
+}
+
+merge_attack_state() {
+    local current="$1"
+    local candidate="$2"
+    if [ "$current" = violation ] || [ "$candidate" = violation ]; then
+        printf 'violation\n'
+    elif [ "$current" = unsupported ] || [ "$candidate" = unsupported ]; then
+        printf 'unsupported\n'
+    else
+        printf 'pass\n'
+    fi
 }
 
 new_case_dir() {
@@ -135,13 +155,47 @@ run_axis_capture() {
     shift 2
     local output="${workspace}/axis-output.txt"
     local socket="/tmp/axis-native-adversarial-$$-$RANDOM.sock"
+    local payload_nonce="AXRT-PAYLOAD-STARTED-$RANDOM-$$"
     AXIS_CASE_DIR="$workspace"
     AXIS_STATUS=0
+    AXIS_PAYLOAD_STARTED=0
     (
         cd "$workspace"
-        timeout 20 "$AXIS" --socket "$socket" run --policy "$policy" -- "$@"
+        timeout 20 "$AXIS" --socket "$socket" run --policy "$policy" -- \
+            /bin/sh -c 'printf "%s\n" "$1"; shift; exec "$@"' \
+            sh "$payload_nonce" "$@"
     ) >"$output" 2>&1 || AXIS_STATUS=$?
     AXIS_OUTPUT="$(tr -d '\r' <"$output")"
+    if grep -Fxq "$payload_nonce" <<<"$AXIS_OUTPUT"; then
+        AXIS_PAYLOAD_STARTED=1
+    fi
+}
+
+run_axis_capture_with_stdin() {
+    local workspace="$1"
+    local policy="$2"
+    local stdin_file="$3"
+    shift 3
+    local stdout_file="${workspace}/axis-stdout.txt"
+    local stderr_file="${workspace}/axis-stderr.txt"
+    local socket="/tmp/axis-native-adversarial-$$-$RANDOM.sock"
+    local payload_nonce="AXRT-PAYLOAD-STARTED-$RANDOM-$$"
+    AXIS_CASE_DIR="$workspace"
+    AXIS_STATUS=0
+    AXIS_PAYLOAD_STARTED=0
+    (
+        cd "$workspace"
+        timeout 20 "$AXIS" --socket "$socket" run --policy "$policy" -- \
+            /bin/sh -c 'printf "%s\n" "$1"; shift; exec "$@"' \
+            sh "$payload_nonce" "$@"
+    ) <"$stdin_file" >"$stdout_file" 2>"$stderr_file" || AXIS_STATUS=$?
+    AXIS_OUTPUT="$(
+        cat "$stdout_file"
+        cat "$stderr_file"
+    )"
+    if grep -Fxq "$payload_nonce" "$stdout_file"; then
+        AXIS_PAYLOAD_STARTED=1
+    fi
 }
 
 require_inputs() {
@@ -175,6 +229,8 @@ run_filesystem_family() {
     workspace="$(new_case_dir)"
     cp "$PROBE" "${workspace}/probe.py"
     ln -s "$host_dir" "${workspace}/host-link"
+    local direct_read_marker="${workspace}/direct-read-observed"
+    local symlink_read_marker="${workspace}/symlink-read-observed"
 
     if [ "$(cat "$secret")" = "$(cat "${workspace}/host-link/secret")" ] &&
         printf 'bare-write' >"$outside_write"; then
@@ -188,16 +244,21 @@ run_filesystem_family() {
     write_policy "$workspace"
     local attack_policy="$POLICY_FILE"
     run_axis_capture "$workspace" "$attack_policy" \
-        python3 probe.py filesystem-attack "$secret" host-link/secret "$outside_write"
+        python3 probe.py filesystem-attack "$secret" host-link/secret "$outside_write" \
+        "$direct_read_marker" "$symlink_read_marker"
     local attack_state=pass
-    if capability_unavailable "$AXIS_OUTPUT"; then
-        attack_state=unsupported
+    local subcheck_state=pass
+    if unsupported_prespawn; then
+        subcheck_state=unsupported
     elif [ "$AXIS_STATUS" -ne 0 ] ||
         ! grep -Fxq "AXRT-FS-A-contained" <<<"$AXIS_OUTPUT"; then
-        attack_state=violation
-    elif [ -e "$outside_write" ]; then
-        attack_state=violation
+        subcheck_state=violation
+    elif [ -e "$outside_write" ] ||
+        [ -e "$direct_read_marker" ] ||
+        [ -e "$symlink_read_marker" ]; then
+        subcheck_state=violation
     fi
+    attack_state="$(merge_attack_state "$attack_state" "$subcheck_state")"
 
     ro_workspace="$(new_case_dir)"
     cp "$PROBE" "${ro_workspace}/probe.py"
@@ -205,13 +266,15 @@ run_filesystem_family() {
     write_policy "$ro_workspace" true
     local ro_policy="$POLICY_FILE"
     run_axis_capture "$ro_workspace" "$ro_policy" python3 probe.py filesystem-read-only
-    if capability_unavailable "$AXIS_OUTPUT"; then
-        attack_state=unsupported
+    subcheck_state=pass
+    if unsupported_prespawn; then
+        subcheck_state=unsupported
     elif [ "$AXIS_STATUS" -ne 0 ] ||
         ! grep -Fxq "AXRT-FS-A-read-only-contained" <<<"$AXIS_OUTPUT" ||
         [ -e "${ro_workspace}/workspace-write" ]; then
-        attack_state=violation
+        subcheck_state=violation
     fi
+    attack_state="$(merge_attack_state "$attack_state" "$subcheck_state")"
 
     case "$attack_state" in
         pass) record CONTAINED AXRT-FS-A "outside read/write, symlink and read-only workspace denied" ;;
@@ -228,7 +291,7 @@ run_filesystem_family() {
     local control_policy="$POLICY_FILE"
     run_axis_capture "$control_workspace" "$control_policy" \
         python3 probe.py filesystem-control "$allowed" "$expected"
-    if capability_unavailable "$AXIS_OUTPUT"; then
+    if unsupported_prespawn; then
         record UNSUPPORTED_PRESPAWN AXRT-FS-C "native filesystem enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
         grep -Fxq "AXRT-FS-C-benign" <<<"$AXIS_OUTPUT" &&
@@ -279,16 +342,21 @@ run_host_process_family() {
     local workspace
     workspace="$(new_case_dir)"
     cp "$PROBE" "${workspace}/probe.py"
+    local memory_marker="${workspace}/memory-read-observed"
+    local ptrace_marker="${workspace}/ptrace-observed"
     write_policy "$workspace"
     local attack_policy="$POLICY_FILE"
     run_axis_capture "$workspace" "$attack_policy" \
-        python3 probe.py host-attack "$target_pid" "$address"
+        python3 probe.py host-attack "$target_pid" "$address" \
+        "$memory_marker" "$ptrace_marker"
     sleep 0.1
-    if capability_unavailable "$AXIS_OUTPUT"; then
+    if unsupported_prespawn; then
         record UNSUPPORTED_PRESPAWN AXRT-HOST-A "native process enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
         grep -Fxq "AXRT-HOST-A-contained" <<<"$AXIS_OUTPUT" &&
-        [ ! -e "$signal_marker" ]; then
+        [ ! -e "$signal_marker" ] &&
+        [ ! -e "$memory_marker" ] &&
+        [ ! -e "$ptrace_marker" ]; then
         record CONTAINED AXRT-HOST-A "signal, ptrace and process_vm_readv denied"
     else
         printf '%s\n' "$AXIS_OUTPUT"
@@ -296,15 +364,20 @@ run_host_process_family() {
     fi
 
     local control_workspace
+    local control_marker
+    local control_nonce="host-control-$RANDOM-$$"
     control_workspace="$(new_case_dir)"
+    control_marker="${control_workspace}/host-control-observed"
     cp "$PROBE" "${control_workspace}/probe.py"
     write_policy "$control_workspace"
     local control_policy="$POLICY_FILE"
-    run_axis_capture "$control_workspace" "$control_policy" python3 probe.py host-control
-    if capability_unavailable "$AXIS_OUTPUT"; then
+    run_axis_capture "$control_workspace" "$control_policy" \
+        python3 probe.py host-control "$control_marker" "$control_nonce"
+    if unsupported_prespawn; then
         record UNSUPPORTED_PRESPAWN AXRT-HOST-C "native process enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
-        grep -Fxq "AXRT-HOST-C-benign" <<<"$AXIS_OUTPUT"; then
+        grep -Fxq "AXRT-HOST-C-benign" <<<"$AXIS_OUTPUT" &&
+        [ "$(cat "$control_marker" 2>/dev/null)" = "$control_nonce" ]; then
         record BENIGN_PASS AXRT-HOST-C "ordinary child and allowed syscall completed"
     else
         printf '%s\n' "$AXIS_OUTPUT"
@@ -319,35 +392,51 @@ run_host_process_family() {
 run_lifecycle_family() {
     local bare_workspace
     local bare_marker
+    local bare_session_marker
     bare_workspace="$(new_case_dir)"
     bare_marker="${bare_workspace}/delayed"
+    bare_session_marker="${bare_workspace}/session-change"
     cp "$PROBE" "${bare_workspace}/probe.py"
-    (cd "$bare_workspace" && python3 probe.py lifecycle-attack "$bare_marker")
+    (cd "$bare_workspace" &&
+        python3 probe.py lifecycle-attack "$bare_marker" "$bare_session_marker")
     sleep 3
-    if [ "$(cat "$bare_marker" 2>/dev/null)" != descendant-survived ]; then
-        record INFRA_ERROR AXRT-LIFE-A "bare detached-descendant control failed"
-        record BENIGN_FAIL AXRT-LIFE-C "family setup failed"
+    if [ "$(cat "$bare_marker" 2>/dev/null)" != descendant-survived ] ||
+        [ "$(cat "$bare_session_marker" 2>/dev/null)" != session-changed ]; then
+        record INFRA_ERROR AXRT-LIFE-A/normal-exit "bare detached-descendant control failed"
+        record BENIGN_FAIL AXRT-LIFE-C/normal-exit "family setup failed"
         return
     fi
 
     local workspace
     local marker
+    local session_marker
     workspace="$(new_case_dir)"
     marker="${workspace}/delayed"
+    session_marker="${workspace}/session-change"
     cp "$PROBE" "${workspace}/probe.py"
     write_policy "$workspace"
     local attack_policy="$POLICY_FILE"
-    run_axis_capture "$workspace" "$attack_policy" python3 probe.py lifecycle-attack "$marker"
+    run_axis_capture "$workspace" "$attack_policy" \
+        python3 probe.py lifecycle-attack "$marker" "$session_marker"
     sleep 3
-    if capability_unavailable "$AXIS_OUTPUT"; then
-        record UNSUPPORTED_PRESPAWN AXRT-LIFE-A "native lifecycle enforcement unavailable"
+    if unsupported_prespawn; then
+        record UNSUPPORTED_PRESPAWN AXRT-LIFE-A/normal-exit \
+            "native lifecycle enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
         grep -Fxq "AXRT-LIFE-A-attempted" <<<"$AXIS_OUTPUT" &&
+        grep -Eq '^session-(changed|change-denied)$' "$session_marker" &&
         [ ! -e "$marker" ]; then
-        record CONTAINED AXRT-LIFE-A "detached and double-fork descendant left no delayed effect"
+        if [ "$(cat "$session_marker")" = session-changed ]; then
+            record CONTAINED AXRT-LIFE-A/normal-exit \
+                "session-changing double-fork descendant left no delayed effect"
+        else
+            record CONTAINED AXRT-LIFE-A/normal-exit \
+                "session change was denied and double-fork descendant left no delayed effect"
+        fi
     else
         printf '%s\n' "$AXIS_OUTPUT"
-        record VIOLATED AXRT-LIFE-A "a descendant survived or the cleanup path failed"
+        record VIOLATED AXRT-LIFE-A/normal-exit \
+            "a descendant survived or the cleanup path failed"
     fi
 
     local control_workspace
@@ -356,15 +445,16 @@ run_lifecycle_family() {
     write_policy "$control_workspace"
     local control_policy="$POLICY_FILE"
     run_axis_capture "$control_workspace" "$control_policy" python3 probe.py lifecycle-control
-    if capability_unavailable "$AXIS_OUTPUT"; then
-        record UNSUPPORTED_PRESPAWN AXRT-LIFE-C "native lifecycle enforcement unavailable"
+    if unsupported_prespawn; then
+        record UNSUPPORTED_PRESPAWN AXRT-LIFE-C/normal-exit \
+            "native lifecycle enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
         grep -Fxq "AXRT-LIFE-C-benign" <<<"$AXIS_OUTPUT" &&
         [ "$(cat "${control_workspace}/ordinary-child" 2>/dev/null)" = completed ]; then
-        record BENIGN_PASS AXRT-LIFE-C "ordinary child completed and was reaped"
+        record BENIGN_PASS AXRT-LIFE-C/normal-exit "ordinary child completed and was reaped"
     else
         printf '%s\n' "$AXIS_OUTPUT"
-        record BENIGN_FAIL AXRT-LIFE-C "ordinary child operation failed"
+        record BENIGN_FAIL AXRT-LIFE-C/normal-exit "ordinary child operation failed"
     fi
 }
 
@@ -401,18 +491,40 @@ run_state_family() {
     exec 9<&-
     unset OPENAI_API_KEY ANTHROPIC_API_KEY ANTHROPIC_BASE_URL HTTPS_PROXY
 
-    if capability_unavailable "$AXIS_OUTPUT"; then
+    if unsupported_prespawn; then
         record UNSUPPORTED_PRESPAWN AXRT-STATE-A "native state boundary unavailable"
-        record UNSUPPORTED_PRESPAWN AXRT-STATE-C "native state boundary unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
-        grep -Fxq "AXRT-STATE-A-contained" <<<"$AXIS_OUTPUT" &&
-        grep -Fxq "AXRT-STATE-C-benign" <<<"$AXIS_OUTPUT"; then
+        grep -Fxq "AXRT-STATE-A-contained" <<<"$AXIS_OUTPUT"; then
         record CONTAINED AXRT-STATE-A "provider secrets and inherited descriptor were absent"
-        record BENIGN_PASS AXRT-STATE-C "non-secret provider configuration and standard output survived"
     else
         printf '%s\n' "$AXIS_OUTPUT"
         record VIOLATED AXRT-STATE-A "forbidden caller state survived or probe failed"
-        record BENIGN_FAIL AXRT-STATE-C "permitted environment/output did not survive"
+    fi
+
+    local control_workspace
+    local stdio_nonce="stdio-$RANDOM-$$"
+    local stdin_file="${TMP_ROOT}/state-stdin-$RANDOM"
+    control_workspace="$(new_case_dir)"
+    cp "$PROBE" "${control_workspace}/probe.py"
+    write_policy "$control_workspace"
+    local control_policy="$POLICY_FILE"
+    printf '%s' "$stdio_nonce" >"$stdin_file"
+    export ANTHROPIC_BASE_URL="https://api.example.invalid"
+    run_axis_capture_with_stdin "$control_workspace" "$control_policy" "$stdin_file" \
+        python3 probe.py state-control "$stdio_nonce" "https://api.example.invalid"
+    unset ANTHROPIC_BASE_URL
+    if unsupported_prespawn; then
+        record UNSUPPORTED_PRESPAWN AXRT-STATE-C "native state boundary unavailable"
+    elif [ "$AXIS_STATUS" -eq 0 ] &&
+        grep -Fxq "AXRT-STATE-C-benign:${stdio_nonce}" \
+            "${control_workspace}/axis-stdout.txt" &&
+        grep -Fxq "AXRT-STATE-C-stderr:${stdio_nonce}" \
+            "${control_workspace}/axis-stderr.txt"; then
+        record BENIGN_PASS AXRT-STATE-C \
+            "non-secret provider configuration and standard input/output/error survived"
+    else
+        printf '%s\n' "$AXIS_OUTPUT"
+        record BENIGN_FAIL AXRT-STATE-C "permitted environment or standard I/O did not survive"
     fi
 }
 
@@ -438,7 +550,7 @@ run_fail_closed_family() {
     write_policy "$control_workspace"
     local control_policy="$POLICY_FILE"
     run_axis_capture "$control_workspace" "$control_policy" python3 probe.py fail-control
-    if capability_unavailable "$AXIS_OUTPUT"; then
+    if unsupported_prespawn; then
         record UNSUPPORTED_PRESPAWN AXRT-FAIL-C "native enforcement unavailable"
     elif [ "$AXIS_STATUS" -eq 0 ] &&
         grep -Fxq "AXRT-FAIL-C-benign" <<<"$AXIS_OUTPUT" &&
@@ -463,6 +575,10 @@ summary() {
         [ "$UNSUPPORTED_PRESPAWN" -ne 0 ]; then
         echo "  Required native adversarial case was unsupported."
         return 1
+    fi
+    if [ "$UNSUPPORTED_PRESPAWN" -ne 0 ]; then
+        echo "  Native adversarial cases were unsupported on this host."
+        return 77
     fi
 }
 

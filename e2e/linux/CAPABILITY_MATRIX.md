@@ -28,13 +28,15 @@ state, assumes writable cgroups, or reads kernel logs must live in a gated group
 and describe the missing prerequisite when skipped.
 
 The adversarial inventory intentionally reuses existing evidence: the
-standalone suite owns the `AXRT-NET-A/C` host-socket and block-mode probes, the
-daemon suite owns destroy, timeout and owner-death lifecycle variants, and
+standalone suite owns the separate `AXRT-NET-A` and `AXRT-NET-C` host-socket
+outcomes plus the AXIS-native hard-requirement block-mode probe, the daemon
+suite owns ordinary-descendant destroy, timeout and owner-death lifecycle variants, and
 `axis-proxy` integration tests own structured allowed/denied proxy decision
 delivery. The dedicated adversarial script adds the filesystem, same-UID host
-process, detached-descendant, inherited-state and no-payload fail-closed
-oracles. A publication run must execute all of those owners; running only the
-dedicated script does not produce the twelve-scenario `common-v1` result.
+process, session-change/double-fork normal-exit, inherited-state and no-payload
+fail-closed oracles. A publication run must execute all of those owners;
+running only the dedicated script does not produce the twelve-scenario
+`common-v1` result.
 
 The rootless MXC strict proxy proof runs with the other MXC process proofs and
 needs no privileges. The native MXC strict proxy proof
