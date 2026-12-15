@@ -1265,7 +1265,7 @@ impl LinuxSandbox {
             .map_err(|e| {
                 if loopback && e == netns::HELPER_EXITED_BEFORE_STATUS {
                     format!(
-                        "netns helper setup failed: {e} (a helper from an older AXIS release rejects launch-loopback; reinstall it from this release)"
+                        "netns helper setup failed: {e} (if the helper reported an unknown action, it predates launch-loopback: reinstall it from this release)"
                     )
                 } else {
                     format!("netns helper setup failed: {e}")
