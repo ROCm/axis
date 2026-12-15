@@ -762,6 +762,7 @@ mod tests {
             env: Vec::new(),
             proxy_port: 0,
             proxy_addr: None,
+            proxy_listener_in_sandbox: false,
             connect_attribution: None,
             capture_output: true,
             interactive_terminal: false,

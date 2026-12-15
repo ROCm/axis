@@ -492,6 +492,7 @@ async fn measure_sandbox_startup(profile: RuntimeProfileCase) -> Result<StartupS
         env: Vec::new(),
         proxy_port,
         proxy_addr,
+        proxy_listener_in_sandbox: false,
         connect_attribution,
         capture_output: false,
         interactive_terminal: profile == RuntimeProfileCase::Interactive,

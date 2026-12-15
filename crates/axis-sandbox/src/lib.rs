@@ -15,7 +15,9 @@ pub mod windows;
 pub mod workspace;
 
 mod sandbox;
-pub use sandbox::{Sandbox, SandboxConfig, SandboxError, StartupTrace, proxy_bind_addr};
+pub use sandbox::{
+    Sandbox, SandboxConfig, SandboxError, StartupTrace, prelaunch_netns_helper, proxy_bind_addr,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {

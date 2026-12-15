@@ -237,10 +237,12 @@ enforce the policy:
 1. MXC Bubblewrap or native Landlock — filesystem allowlist enforced by the selected backend
 2. AXIS seccomp default-deny — policy-aware syscall and socket-domain filtering
 3. block-mode networking — IP socket domains denied without proxy env injection
-4. proxy-mode networking — netns + veth + firewall rules route permitted
-   traffic through the AXIS proxy and reject direct egress when native netns
-   privileges or the optional AXIS helper are available; otherwise MXC's
-   private network allows egress only to the AXIS proxy, with no privileges
+4. proxy-mode networking — netns + firewall rules route permitted traffic
+   through the AXIS proxy and log and reject direct egress when native netns
+   privileges or the optional AXIS helper are available (the proxy is reached
+   over a veth pair, or, for `axis run` through the helper, on the namespace's
+   own loopback); otherwise MXC's private network allows egress only to the
+   AXIS proxy, with no privileges
 5. bubblewrap fallback — block-mode fallback when Landlock is unavailable and a
    safe system `bwrap` can preserve the requested semantics
 

@@ -165,8 +165,19 @@ enum InferenceAction {
     Status,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // `axis run` forks its sandbox, parent-death monitor and helpers from this
+    // process. Without runtime worker threads, the copy-on-write faults after
+    // each fork need no TLB shootdown on other CPUs.
+    let mut runtime = if std::env::args_os().nth(1).is_some_and(|arg| arg == "run") {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    runtime.enable_all().build()?.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     // Git-style subcommand extension: if the first arg matches a wrapper
     // in ~/.axis/bin/, execute it directly. This lets `axis claude ...`
     // work as `claude ...` through the AXIS sandbox.
@@ -788,6 +799,8 @@ async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> 
 
     let sandbox_id = axis_core::types::SandboxId::new();
     let workspace = std::env::current_dir()?;
+    // The helper starts up while the proxy binds and the sandbox is created.
+    axis_sandbox::prelaunch_netns_helper(sandbox_id, &policy, &workspace);
     let connect_attribution =
         if axis_core::connect_attribution::policy_requires_connect_attribution(&policy) {
             Some(axis_core::connect_attribution::ConnectAttributionStore::default())
@@ -796,9 +809,10 @@ async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> 
         };
     let inference_endpoint = configured_standalone_inference_endpoint()?;
 
-    // Start an inline proxy if policy uses proxy mode.
-    let mut proxy_peer = None;
-    let proxy_addr = match standalone_proxy_config_for_sandbox(
+    // An inline proxy for proxy mode. It binds before the sandbox is created,
+    // which needs its address, and serves once the sandbox has started, which
+    // may hand it a listener inside the sandbox's network namespace instead.
+    let proxy = match standalone_proxy_config_for_sandbox(
         sandbox_id,
         &policy,
         inference_endpoint,
@@ -811,19 +825,14 @@ async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> 
                 .bind()
                 .await
                 .map_err(|e| anyhow::anyhow!("proxy bind: {e}"))?;
-            proxy_peer = proxy.sandbox_process_peer();
-            if !quiet {
-                eprintln!("AXIS: proxy on {addr}");
-            }
-            tokio::spawn(async move {
-                if let Err(e) = proxy.run().await {
-                    eprintln!("AXIS: proxy exited: {e}");
-                }
-            });
-            Some(addr)
+            Some((proxy, addr))
         }
         None => None,
     };
+    let proxy_addr = proxy.as_ref().map(|(_, addr)| *addr);
+    let proxy_peer = proxy
+        .as_ref()
+        .and_then(|(proxy, _)| proxy.sandbox_process_peer());
     let proxy_port = proxy_addr.map(|addr| addr.port()).unwrap_or(0);
 
     let mut env = collect_standalone_sandbox_env();
@@ -856,6 +865,7 @@ async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> 
         env,
         proxy_port,
         proxy_addr,
+        proxy_listener_in_sandbox: true,
         connect_attribution,
         capture_output: false,
         interactive_terminal: quiet,
@@ -872,6 +882,31 @@ async fn run_command(policy: &str, command: &[String], is_interactive: bool) -> 
     let interrupted = interrupt_signal(!quiet)?;
     let mut sandbox = axis_sandbox::Sandbox::create(config).map_err(|e| anyhow::anyhow!("{e}"))?;
     sandbox.start().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some((mut proxy, mut addr)) = proxy {
+        if let Some(listener) = sandbox.take_proxy_listener() {
+            match proxy.serve_sandbox_netns_listener(listener) {
+                Ok(sandbox_addr) => addr = sandbox_addr,
+                Err(e) => {
+                    sandbox.destroy().ok();
+                    anyhow::bail!("proxy: {e}");
+                }
+            }
+        }
+        // Built while the sandbox command starts up; until the proxy runs,
+        // its connections wait in the listener backlog.
+        if let Err(e) = proxy.ensure_policy_engine() {
+            sandbox.destroy().ok();
+            anyhow::bail!("proxy: {e}");
+        }
+        if !quiet {
+            eprintln!("AXIS: proxy on {addr}");
+        }
+        tokio::spawn(async move {
+            if let Err(e) = proxy.run().await {
+                eprintln!("AXIS: proxy exited: {e}");
+            }
+        });
+    }
     if let (Some(peer), Some(pid)) = (proxy_peer, sandbox.pid) {
         peer.set_root(pid);
     }

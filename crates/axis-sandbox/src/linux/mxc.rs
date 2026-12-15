@@ -1629,7 +1629,8 @@ fn network_uses_netns_helper(network: &super::strategy::NetworkStrategy) -> bool
     matches!(
         network,
         super::strategy::NetworkStrategy::Proxy {
-            setup: super::strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch,
+            setup: super::strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch
+                | super::strategy::ProxyNetworkSetup::AxisNetnsHelperLoopback,
             ..
         }
     )
@@ -2168,7 +2169,9 @@ impl SandboxImpl for MxcLinuxSandbox {
             // refuses this strategy (`reject_mxc_helper_launch`); refuse it
             // here too, so it can never start without its network boundary.
             super::strategy::NetworkStrategy::Proxy {
-                setup: super::strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch,
+                setup:
+                    super::strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch
+                    | super::strategy::ProxyNetworkSetup::AxisNetnsHelperLoopback,
                 ..
             } => {
                 super::close_fd(cgroup_procs_fd);
@@ -4284,6 +4287,7 @@ mod tests {
             ],
             proxy_port: 0,
             proxy_addr: None,
+            proxy_listener_in_sandbox: false,
             connect_attribution: None,
             capture_output: true,
             interactive_terminal: false,
