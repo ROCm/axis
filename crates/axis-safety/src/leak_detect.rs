@@ -8,6 +8,7 @@
 
 use crate::patterns::{CredentialPattern, default_patterns};
 use aho_corasick::AhoCorasick;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -37,43 +38,46 @@ pub struct LeakFinding {
 ///
 /// Uses Aho-Corasick for fast prefix scanning, then confirms with full regex.
 pub struct LeakDetector {
-    /// Fast prefix scanner — matches short prefixes of known credential formats.
-    prefix_scanner: AhoCorasick,
-    /// Full regex patterns for confirmation.
-    patterns: Vec<CredentialPattern>,
+    /// Fast prefix scanner — matches short prefixes of known credential
+    /// formats. Built on the first scan, so a sandbox that sends no data
+    /// never pays for it.
+    prefix_scanner: OnceLock<AhoCorasick>,
+    /// Full regex patterns for confirmation, compiled when the prefix scanner
+    /// first finds a candidate.
+    patterns: OnceLock<Vec<CredentialPattern>>,
+}
+
+/// Short prefixes of each pattern, for fast Aho-Corasick scanning.
+const CREDENTIAL_PREFIXES: &[&str] = &[
+    "sk-",         // openai
+    "sk-ant-",     // anthropic
+    "AKIA",        // aws access key
+    "aws_secret",  // aws secret
+    "ghp_",        // github pat
+    "github_pat_", // github fine-grained
+    "xox",         // slack
+    "sk_live_",    // stripe live
+    "sk_test_",    // stripe test
+    "-----BEGIN",  // pem
+    "bearer ",     // bearer token (lowercase)
+    "Bearer ",     // bearer token (capitalized)
+    "x-api-key",   // generic api key header
+    "api_key",     // generic api key
+    "api-key",     // generic api key variant
+];
+
+fn build_prefix_scanner() -> Result<AhoCorasick, LeakDetectError> {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(false)
+        .build(CREDENTIAL_PREFIXES)
+        .map_err(|e| LeakDetectError::BuildError(e.to_string()))
 }
 
 impl LeakDetector {
     pub fn new() -> Result<Self, LeakDetectError> {
-        let patterns = default_patterns();
-
-        // Extract short prefixes from each pattern for fast Aho-Corasick scanning.
-        let prefixes: Vec<String> = vec![
-            "sk-".into(),         // openai
-            "sk-ant-".into(),     // anthropic
-            "AKIA".into(),        // aws access key
-            "aws_secret".into(),  // aws secret
-            "ghp_".into(),        // github pat
-            "github_pat_".into(), // github fine-grained
-            "xox".into(),         // slack
-            "sk_live_".into(),    // stripe live
-            "sk_test_".into(),    // stripe test
-            "-----BEGIN".into(),  // pem
-            "bearer ".into(),     // bearer token (lowercase)
-            "Bearer ".into(),     // bearer token (capitalized)
-            "x-api-key".into(),   // generic api key header
-            "api_key".into(),     // generic api key
-            "api-key".into(),     // generic api key variant
-        ];
-
-        let prefix_scanner = AhoCorasick::builder()
-            .ascii_case_insensitive(false)
-            .build(&prefixes)
-            .map_err(|e| LeakDetectError::BuildError(e.to_string()))?;
-
         Ok(Self {
-            prefix_scanner,
-            patterns,
+            prefix_scanner: OnceLock::new(),
+            patterns: OnceLock::new(),
         })
     }
 
@@ -88,8 +92,11 @@ impl LeakDetector {
         };
 
         // Phase 1: fast Aho-Corasick prefix scan.
+        let prefix_scanner = self.prefix_scanner.get_or_init(|| {
+            build_prefix_scanner().expect("the constant credential prefixes always build")
+        });
         let mut candidate_regions = Vec::new();
-        for mat in self.prefix_scanner.find_iter(data) {
+        for mat in prefix_scanner.find_iter(data) {
             // Expand the match region for regex confirmation.
             let start = mat.start();
             let end = (start + 200).min(data.len());
@@ -101,9 +108,10 @@ impl LeakDetector {
         }
 
         // Phase 2: regex confirmation on candidate regions.
+        let patterns = self.patterns.get_or_init(default_patterns);
         for region in &candidate_regions {
             let slice = &text[region.clone()];
-            for pattern in &self.patterns {
+            for pattern in patterns {
                 if let Some(m) = pattern.regex.find(slice) {
                     let absolute_offset = region.start + m.start();
                     // Avoid duplicate findings at the same offset for the same pattern.
@@ -197,5 +205,10 @@ mod tests {
         let redacted = LeakDetector::redact_match(&fixture);
         assert!(redacted.starts_with("sk-ant-a"));
         assert!(redacted.ends_with("...REDACTED"));
+    }
+
+    #[test]
+    fn credential_prefix_scanner_builds() {
+        build_prefix_scanner().unwrap();
     }
 }
