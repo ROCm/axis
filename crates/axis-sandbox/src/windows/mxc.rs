@@ -1939,6 +1939,7 @@ mod tests {
             env: vec![("PATH".into(), "safe-path".into())],
             proxy_port: 0,
             proxy_addr: None,
+            proxy_listener_in_sandbox: false,
             connect_attribution: None,
             capture_output: false,
             interactive_terminal: false,

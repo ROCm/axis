@@ -8,6 +8,7 @@ pub mod bypass_audit;
 mod connect_attribution;
 mod identity;
 pub mod landlock;
+mod loopback_firewall;
 pub mod mxc;
 pub mod netns;
 pub mod resources;
@@ -19,7 +20,7 @@ use crate::sandbox::{SandboxConfig, SandboxError, SandboxImpl};
 use axis_core::connect_attribution::policy_requires_connect_attribution;
 use axis_core::types::SandboxId;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::process::Child;
 
 const CLOSED_FD: i32 = -1;
@@ -379,6 +380,141 @@ impl Drop for NetnsHelperOwnerPidFd {
     }
 }
 
+/// A netns helper started before its sandbox existed (see
+/// `prelaunch_netns_helper`), waiting on its listener channel for the launch.
+struct PrelaunchedNetnsHelper {
+    sandbox_id: SandboxId,
+    working_dir: std::path::PathBuf,
+    /// The helper, its listener channel and the read end of its sync pipe,
+    /// until the helper is sent its launch.
+    process: Option<(
+        Child,
+        connect_attribution::SeccompListenerPair,
+        std::os::fd::OwnedFd,
+    )>,
+}
+
+static PRELAUNCHED_NETNS_HELPER: std::sync::Mutex<Option<PrelaunchedNetnsHelper>> =
+    std::sync::Mutex::new(None);
+
+impl PrelaunchedNetnsHelper {
+    /// Sends the helper its launch. From then on it reports on its sync pipe
+    /// and sends the proxy listener as a `launch-loopback` helper does.
+    fn launch(
+        mut self,
+        proxy_port: u16,
+        spec_fd: i32,
+        cgroup_procs_fd: Option<i32>,
+    ) -> io::Result<(
+        Child,
+        connect_attribution::SeccompListenerPair,
+        std::os::fd::OwnedFd,
+    )> {
+        let (_, channel, _) = self
+            .process
+            .as_ref()
+            .expect("a helper keeps its process until its launch");
+        let fds: Vec<i32> = std::iter::once(spec_fd).chain(cgroup_procs_fd).collect();
+        channel.send_fds(
+            &netns::deferred_launch_message(proxy_port, cgroup_procs_fd.is_some()),
+            &fds,
+        )?;
+        Ok(self
+            .process
+            .take()
+            .expect("a helper keeps its process until its launch"))
+    }
+}
+
+impl Drop for PrelaunchedNetnsHelper {
+    /// Ends a helper that was not sent a launch, which has run nothing yet.
+    fn drop(&mut self) {
+        if let Some((mut child, channel, _)) = self.process.take() {
+            drop(channel);
+            // It waits interruptibly for its launch, so SIGKILL ends it at once.
+            if let Err(e) = child.kill().and_then(|()| child.wait()) {
+                tracing::warn!("sandbox {}: unused netns helper: {e}", self.sandbox_id);
+            }
+        }
+    }
+}
+
+/// Starts the netns helper of sandbox `sandbox_id` before the sandbox is
+/// created, when its launch will be a loopback helper launch, so that the
+/// helper's own startup overlaps the creation. The helper runs nothing until
+/// `start()` sends it the launch, after all of the sandbox's checks.
+pub(crate) fn prelaunch_netns_helper(
+    sandbox_id: SandboxId,
+    policy: &axis_core::policy::Policy,
+    working_dir: &std::path::Path,
+) {
+    if policy_requires_connect_attribution(policy)
+        || landlock::policy_uses_tmpdir(&policy.filesystem)
+        || !strategy::plans_netns_helper_loopback(policy, sandbox_id)
+    {
+        return;
+    }
+    let helper = match spawn_deferred_netns_helper(sandbox_id, working_dir) {
+        Ok(helper) => helper,
+        Err(e) => {
+            tracing::debug!("sandbox {sandbox_id}: netns helper prelaunch failed: {e}");
+            return;
+        }
+    };
+    let previous = PRELAUNCHED_NETNS_HELPER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(helper);
+    drop(previous);
+}
+
+fn spawn_deferred_netns_helper(
+    sandbox_id: SandboxId,
+    working_dir: &std::path::Path,
+) -> io::Result<PrelaunchedNetnsHelper> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut listener_channel = connect_attribution::SeccompListenerPair::new()?;
+    let listener_channel_fd = listener_channel
+        .child_fd()
+        .expect("a new listener pair has a child end");
+    let (sync_read_fd, sync_write_fd) = helper_sync_pipe()?;
+    let sync_read = unsafe { OwnedFd::from_raw_fd(sync_read_fd) };
+    let sync_write = unsafe { OwnedFd::from_raw_fd(sync_write_fd) };
+    let mut owner_guard = NetnsHelperOwnerPidFd::new()?;
+
+    let mut cmd = std::process::Command::new(netns::helper_path());
+    cmd.args([
+        "launch-loopback-deferred".to_string(),
+        sandbox_id.to_string(),
+        sync_write_fd.to_string(),
+        owner_guard.fd().to_string(),
+        listener_channel_fd.to_string(),
+    ]);
+    cmd.current_dir(working_dir);
+    cmd.env_clear();
+    inherit_fds_on_spawn(&mut cmd, [sync_write_fd, listener_channel_fd]);
+    owner_guard.configure_command(&mut cmd);
+    let child = cmd.spawn()?;
+    owner_guard.spawned();
+    drop(sync_write);
+    listener_channel.close_child_in_parent();
+    Ok(PrelaunchedNetnsHelper {
+        sandbox_id,
+        working_dir: working_dir.to_path_buf(),
+        process: Some((child, listener_channel, sync_read)),
+    })
+}
+
+/// The helper `prelaunch_netns_helper` started for `sandbox_id`, if any. One
+/// started for another sandbox stays for that sandbox.
+fn take_prelaunched_netns_helper(sandbox_id: SandboxId) -> Option<PrelaunchedNetnsHelper> {
+    PRELAUNCHED_NETNS_HELPER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|helper| helper.sandbox_id == sandbox_id)
+}
+
 /// Linux sandbox using native isolation primitives.
 pub(crate) struct LinuxSandbox {
     config: SandboxConfig,
@@ -395,6 +531,9 @@ pub(crate) struct LinuxSandbox {
     connect_supervisor: Option<connect_attribution::ConnectAttributionSupervisor>,
     tmpdir_active: bool,
     tmpdir_claim: Option<landlock::TmpdirClaim>,
+    /// The proxy listener inside the sandbox network namespace, until the
+    /// caller takes it (`ProxyNetworkSetup::AxisNetnsHelperLoopback`).
+    proxy_listener: Option<std::net::TcpListener>,
 }
 
 impl LinuxSandbox {
@@ -424,6 +563,7 @@ impl LinuxSandbox {
             connect_supervisor: None,
             tmpdir_active: false,
             tmpdir_claim: None,
+            proxy_listener: None,
         })
     }
 
@@ -572,7 +712,9 @@ impl LinuxSandbox {
                 Ok(true)
             }
             strategy::NetworkStrategy::Proxy {
-                setup: strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch,
+                setup:
+                    strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch
+                    | strategy::ProxyNetworkSetup::AxisNetnsHelperLoopback,
                 ..
             } => Err(SandboxError::IsolationFailed(
                 "binary-restricted proxy policy requires connect-time attribution, which is not implemented for axis-netns-helper launch"
@@ -985,9 +1127,15 @@ impl LinuxSandbox {
         Ok(pid)
     }
 
-    fn start_with_netns_helper(&mut self, proxy_port: u16) -> Result<u32, SandboxError> {
-        use std::process::Command;
-
+    /// With `loopback`, the helper starts the payload in a new network
+    /// namespace that has only loopback and returns the proxy listener it
+    /// created there; nothing in the host network is left to destroy.
+    fn start_with_netns_helper(
+        &mut self,
+        proxy_port: u16,
+        loopback: bool,
+        prelaunched: Option<PrelaunchedNetnsHelper>,
+    ) -> Result<u32, SandboxError> {
         if self.connect_attribution_required() {
             return Err(SandboxError::IsolationFailed(
                 "binary-restricted proxy policy requires connect-time attribution, which is not implemented for axis-netns-helper launch"
@@ -1074,38 +1222,127 @@ impl LinuxSandbox {
             }
         };
 
-        let (sync_read_fd, sync_write_fd) = match helper_sync_pipe() {
-            Ok(fds) => fds,
-            Err(e) => {
-                close_fd(Some(spec_fd));
-                close_fd(cgroup_procs_fd);
-                let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                return Err(append_cleanup_failure(
-                    SandboxError::SpawnFailed(format!("netns helper sync pipe: {e}")),
-                    cleanup_error,
-                ));
-            }
+        let launched = prelaunched
+            .filter(|helper| {
+                loopback
+                    && !self.config.capture_output
+                    && helper.working_dir == self.helper_working_dir()
+            })
+            .and_then(
+                |helper| match helper.launch(proxy_port, spec_fd, cgroup_procs_fd) {
+                    Ok((child, channel, sync_read)) => {
+                        Some((child, Some(channel), sync_read.into_raw_fd()))
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "sandbox {sandbox_id}: prelaunched netns helper did not take its launch: {e}"
+                        );
+                        None
+                    }
+                },
+            );
+        let spawned = match launched {
+            Some(launched) => Ok(launched),
+            None => self.spawn_netns_helper(proxy_port, loopback, spec_fd, cgroup_procs_fd),
         };
-        let mut owner_guard = match NetnsHelperOwnerPidFd::new() {
-            Ok(guard) => guard,
+        close_fd(Some(spec_fd));
+        close_fd(cgroup_procs_fd);
+        let (mut child, mut listener_channel, sync_read_fd) = match spawned {
+            Ok(spawned) => spawned,
             Err(e) => {
-                close_fd(Some(spec_fd));
-                close_fd(Some(sync_read_fd));
-                close_fd(Some(sync_write_fd));
-                close_fd(cgroup_procs_fd);
                 let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                return Err(append_cleanup_failure(
-                    SandboxError::SpawnFailed(format!("netns helper owner pidfd: {e}")),
-                    cleanup_error,
-                ));
+                return Err(append_cleanup_failure(e, cleanup_error));
             }
         };
 
-        let allocation = netns::proxy_netns_allocation(sandbox_id, proxy_port);
-        let mut cmd = Command::new(netns::helper_path());
+        if listener_channel.is_none() {
+            let allocation = netns::proxy_netns_allocation(sandbox_id, proxy_port);
+            self.netns_name = Some(allocation.namespace);
+            self.netns_helper_destroy_token = Some(destroy_token);
+        }
+
+        let started = netns::read_helper_sync(sync_read_fd)
+            .map_err(|e| {
+                if loopback && e == netns::HELPER_EXITED_BEFORE_STATUS {
+                    format!(
+                        "netns helper setup failed: {e} (a helper from an older AXIS release rejects launch-loopback; reinstall it from this release)"
+                    )
+                } else {
+                    format!("netns helper setup failed: {e}")
+                }
+            })
+            .and_then(|()| match listener_channel.as_mut() {
+                Some(channel) => receive_sandbox_proxy_listener(channel, proxy_port)
+                    .map(Some)
+                    .map_err(|e| format!("netns helper proxy listener: {e}")),
+                None => Ok(None),
+            });
+        let proxy_listener = match started {
+            Ok(listener) => listener,
+            Err(e) => {
+                let termination_error = terminate_netns_helper_startup(&mut child)
+                    .err()
+                    .map(|error| format!("helper termination failed: {error}"));
+                let cleanup_error = combine_cleanup_errors(
+                    termination_error,
+                    self.cleanup_parent_resources_after_setup_failure(None),
+                );
+                return Err(append_cleanup_failure(
+                    SandboxError::IsolationFailed(e),
+                    cleanup_error,
+                ));
+            }
+        };
+        self.proxy_listener = proxy_listener;
+
+        self.tmpdir_active = tmpdir_required;
+
+        let pid = child.id();
+        self.child = Some(child);
+        tracing::info!("sandbox {sandbox_id} started via netns helper, pid={pid}");
+        Ok(pid)
+    }
+
+    /// Spawns the netns helper with the launch in its arguments. Returns the
+    /// helper, its listener channel in loopback mode, and the read end of its
+    /// sync pipe.
+    fn spawn_netns_helper(
+        &self,
+        proxy_port: u16,
+        loopback: bool,
+        spec_fd: i32,
+        cgroup_procs_fd: Option<i32>,
+    ) -> Result<(Child, Option<connect_attribution::SeccompListenerPair>, i32), SandboxError> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let mut listener_channel = if loopback {
+            Some(
+                connect_attribution::SeccompListenerPair::new().map_err(|e| {
+                    SandboxError::SpawnFailed(format!("netns helper proxy listener channel: {e}"))
+                })?,
+            )
+        } else {
+            None
+        };
+        let listener_channel_fd = listener_channel
+            .as_ref()
+            .and_then(connect_attribution::SeccompListenerPair::child_fd);
+        let (sync_read_fd, sync_write_fd) = helper_sync_pipe()
+            .map_err(|e| SandboxError::SpawnFailed(format!("netns helper sync pipe: {e}")))?;
+        let sync_read = unsafe { OwnedFd::from_raw_fd(sync_read_fd) };
+        let sync_write = unsafe { OwnedFd::from_raw_fd(sync_write_fd) };
+        let mut owner_guard = NetnsHelperOwnerPidFd::new()
+            .map_err(|e| SandboxError::SpawnFailed(format!("netns helper owner pidfd: {e}")))?;
+
+        let mut cmd = std::process::Command::new(netns::helper_path());
+        let action = if loopback {
+            "launch-loopback"
+        } else {
+            "launch"
+        };
         let helper_args = [
-            "launch".to_string(),
-            sandbox_id.to_string(),
+            action.to_string(),
+            self.config.id.to_string(),
             proxy_port.to_string(),
             spec_fd.to_string(),
             sync_write_fd.to_string(),
@@ -1115,45 +1352,17 @@ impl LinuxSandbox {
             owner_guard.fd().to_string(),
         ];
         cmd.args(helper_args);
-
-        if let Some(dir) = &self.config.working_dir {
-            cmd.current_dir(dir);
-        } else {
-            cmd.current_dir(&self.config.workspace_dir);
+        if let Some(fd) = listener_channel_fd {
+            cmd.arg(fd.to_string());
         }
+        cmd.current_dir(self.helper_working_dir());
 
         if self.config.capture_output {
             cmd.stdin(std::process::Stdio::null());
-            let stdout_file =
-                match std::fs::File::create(self.config.workspace_dir.join("stdout.log")) {
-                    Ok(file) => file,
-                    Err(e) => {
-                        close_fd(Some(spec_fd));
-                        close_fd(Some(sync_read_fd));
-                        close_fd(Some(sync_write_fd));
-                        close_fd(cgroup_procs_fd);
-                        let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                        return Err(append_cleanup_failure(
-                            SandboxError::SpawnFailed(format!("stdout log: {e}")),
-                            cleanup_error,
-                        ));
-                    }
-                };
-            let stderr_file =
-                match std::fs::File::create(self.config.workspace_dir.join("stderr.log")) {
-                    Ok(file) => file,
-                    Err(e) => {
-                        close_fd(Some(spec_fd));
-                        close_fd(Some(sync_read_fd));
-                        close_fd(Some(sync_write_fd));
-                        close_fd(cgroup_procs_fd);
-                        let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                        return Err(append_cleanup_failure(
-                            SandboxError::SpawnFailed(format!("stderr log: {e}")),
-                            cleanup_error,
-                        ));
-                    }
-                };
+            let stdout_file = std::fs::File::create(self.config.workspace_dir.join("stdout.log"))
+                .map_err(|e| SandboxError::SpawnFailed(format!("stdout log: {e}")))?;
+            let stderr_file = std::fs::File::create(self.config.workspace_dir.join("stderr.log"))
+                .map_err(|e| SandboxError::SpawnFailed(format!("stderr log: {e}")))?;
             cmd.stdout(std::process::Stdio::from(stdout_file));
             cmd.stderr(std::process::Stdio::from(stderr_file));
         }
@@ -1165,53 +1374,28 @@ impl LinuxSandbox {
                 spec_fd,
                 sync_write_fd,
                 cgroup_procs_fd,
+                listener_channel_fd,
             },
         );
         owner_guard.configure_command(&mut cmd);
 
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                close_fd(Some(spec_fd));
-                close_fd(Some(sync_read_fd));
-                close_fd(Some(sync_write_fd));
-                close_fd(cgroup_procs_fd);
-                let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                return Err(append_cleanup_failure(
-                    SandboxError::SpawnFailed(format!("netns helper: {e}")),
-                    cleanup_error,
-                ));
-            }
-        };
+        let child = cmd
+            .spawn()
+            .map_err(|e| SandboxError::SpawnFailed(format!("netns helper: {e}")))?;
         owner_guard.spawned();
-
-        close_fd(Some(spec_fd));
-        close_fd(Some(sync_write_fd));
-        close_fd(cgroup_procs_fd);
-
-        self.netns_name = Some(allocation.namespace);
-        self.netns_helper_destroy_token = Some(destroy_token);
-
-        if let Err(e) = netns::read_helper_sync(sync_read_fd) {
-            let termination_error = terminate_netns_helper_startup(&mut child)
-                .err()
-                .map(|error| format!("helper termination failed: {error}"));
-            let cleanup_error = combine_cleanup_errors(
-                termination_error,
-                self.cleanup_parent_resources_after_setup_failure(None),
-            );
-            return Err(append_cleanup_failure(
-                SandboxError::IsolationFailed(format!("netns helper setup failed: {e}")),
-                cleanup_error,
-            ));
+        drop(sync_write);
+        if let Some(channel) = &mut listener_channel {
+            channel.close_child_in_parent();
         }
+        Ok((child, listener_channel, sync_read.into_raw_fd()))
+    }
 
-        self.tmpdir_active = tmpdir_required;
-
-        let pid = child.id();
-        self.child = Some(child);
-        tracing::info!("sandbox {sandbox_id} started via netns helper, pid={pid}");
-        Ok(pid)
+    /// The directory the netns helper, and so the sandboxed process, starts in.
+    fn helper_working_dir(&self) -> &std::path::Path {
+        self.config
+            .working_dir
+            .as_deref()
+            .unwrap_or(&self.config.workspace_dir)
     }
 
     fn helper_target_env(&self) -> Vec<(String, String)> {
@@ -1371,6 +1555,7 @@ struct HelperLaunchFds {
     spec_fd: i32,
     sync_write_fd: i32,
     cgroup_procs_fd: Option<i32>,
+    listener_channel_fd: Option<i32>,
 }
 
 fn configure_helper_launch_fds_for_spawn(cmd: &mut std::process::Command, fds: HelperLaunchFds) {
@@ -1382,6 +1567,7 @@ fn configure_helper_launch_fds_for_spawn(cmd: &mut std::process::Command, fds: H
                 Some(fds.spec_fd),
                 Some(fds.sync_write_fd),
                 fds.cgroup_procs_fd,
+                fds.listener_channel_fd,
             ]
             .into_iter()
             .flatten()
@@ -1393,6 +1579,112 @@ fn configure_helper_launch_fds_for_spawn(cmd: &mut std::process::Command, fds: H
             Ok(())
         });
     }
+}
+
+/// Keeps `fds` open across the exec of `cmd`'s program.
+fn inherit_fds_on_spawn<const N: usize>(cmd: &mut std::process::Command, fds: [i32; N]) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in fds {
+                clear_fd_cloexec(fd).map_err(io::Error::from_raw_os_error)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The proxy listener the helper created in the sandbox's network namespace.
+/// Only processes in that namespace can connect to it, so it must be a
+/// listening TCP socket on `127.0.0.1:<proxy_port>` there, not in this
+/// process's network namespace, where any local process could reach it.
+fn receive_sandbox_proxy_listener(
+    channel: &mut connect_attribution::SeccompListenerPair,
+    proxy_port: u16,
+) -> Result<std::net::TcpListener, String> {
+    use std::os::fd::FromRawFd;
+
+    let fd = channel
+        .recv_listener_fd()
+        .map_err(|e| format!("receive: {e}"))?;
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    let expected = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, proxy_port));
+    let local = listener
+        .local_addr()
+        .map_err(|e| format!("inspect address: {e}"))?;
+    if local != expected
+        || socket_option(fd, libc::SO_DOMAIN)? != libc::AF_INET
+        || socket_option(fd, libc::SO_TYPE)? != libc::SOCK_STREAM
+        || socket_option(fd, libc::SO_ACCEPTCONN)? != 1
+    {
+        return Err(format!(
+            "expected a TCP listener on {expected}, got a socket on {local}"
+        ));
+    }
+    if let Some(own) = own_network_namespace_cookie()?
+        && network_namespace_cookie(fd)? == Some(own)
+    {
+        return Err("the listener is in the caller's network namespace".into());
+    }
+    Ok(listener)
+}
+
+fn socket_option(fd: i32, option: libc::c_int) -> Result<libc::c_int, String> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if ret < 0 {
+        return Err(format!(
+            "inspect socket option {option}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(value)
+}
+
+/// `None` on kernels before 5.14, which have no network namespace cookies.
+fn network_namespace_cookie(fd: i32) -> Result<Option<u64>, String> {
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NETNS_COOKIE,
+            (&mut cookie as *mut u64).cast(),
+            &mut len,
+        )
+    };
+    if ret == 0 {
+        return Ok(Some(cookie));
+    }
+    match io::Error::last_os_error() {
+        error if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
+        error => Err(format!("inspect network namespace: {error}")),
+    }
+}
+
+fn own_network_namespace_cookie() -> Result<Option<u64>, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(format!(
+            "inspect own network namespace: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    network_namespace_cookie(socket.as_raw_fd())
 }
 
 fn helper_rlimits_from_prepared(limits: Option<PreparedRlimits>) -> netns::HelperRlimits {
@@ -1804,6 +2096,8 @@ impl SandboxImpl for LinuxSandbox {
             "sandbox {sandbox_id}: linux isolation plan: {:?}",
             self.plan
         );
+        // A launch that does not use it ends it when it drops.
+        let prelaunched = take_prelaunched_netns_helper(sandbox_id);
         if matches!(
             self.plan.filesystem,
             strategy::FilesystemStrategy::Bubblewrap
@@ -1811,12 +2105,19 @@ impl SandboxImpl for LinuxSandbox {
             return self.start_with_bwrap();
         }
         if let strategy::NetworkStrategy::Proxy {
-            setup: strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch,
-            proxy_port,
-            ..
+            setup, proxy_port, ..
         } = self.plan.network
         {
-            return self.start_with_netns_helper(proxy_port);
+            match setup {
+                strategy::ProxyNetworkSetup::AxisNetnsHelperLaunch => {
+                    return self.start_with_netns_helper(proxy_port, false, None);
+                }
+                strategy::ProxyNetworkSetup::AxisNetnsHelperLoopback => {
+                    return self.start_with_netns_helper(proxy_port, true, prelaunched);
+                }
+                strategy::ProxyNetworkSetup::IpNetnsWithCapNetAdmin
+                | strategy::ProxyNetworkSetup::MxcPrivateNetwork => {}
+            }
         }
         let resolved_identity =
             crate::sandbox::record_startup_result(&trace, "backend.preflight.identity", || {
@@ -2301,6 +2602,27 @@ impl SandboxImpl for LinuxSandbox {
             };
 
         let pid = child.id();
+        // Fork the monitor before the connect supervisor thread starts, so the
+        // fork happens while this process may still be single-threaded.
+        let parent_death_guard = match crate::sandbox::record_startup_result(
+            &trace,
+            "post_spawn_handoff.parent_guard",
+            || ParentDeathGuard::spawn_for_process_group(pid as i32, parent_death_guard_pipe),
+        ) {
+            Ok(guard) => guard,
+            Err(e) => {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+                kill_process_group(pid as i32);
+                let _ = wait_for_killed_child(&mut child, pid as i32);
+                let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
+                return Err(append_cleanup_failure(
+                    SandboxError::SpawnFailed(format!("parent-death guard monitor: {e}")),
+                    cleanup_error,
+                ));
+            }
+        };
         if let Some(mut pair) = seccomp_listener_pair.take() {
             let listener_fd = match crate::sandbox::record_startup_result(
                 &trace,
@@ -2349,25 +2671,6 @@ impl SandboxImpl for LinuxSandbox {
                 }
             }
         }
-        let parent_death_guard = match crate::sandbox::record_startup_result(
-            &trace,
-            "post_spawn_handoff.parent_guard",
-            || ParentDeathGuard::spawn_for_process_group(pid as i32, parent_death_guard_pipe),
-        ) {
-            Ok(guard) => guard,
-            Err(e) => {
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-                kill_process_group(pid as i32);
-                let _ = wait_for_killed_child(&mut child, pid as i32);
-                let cleanup_error = self.cleanup_parent_resources_after_setup_failure(None);
-                return Err(append_cleanup_failure(
-                    SandboxError::SpawnFailed(format!("parent-death guard monitor: {e}")),
-                    cleanup_error,
-                ));
-            }
-        };
         self.parent_death_guard = Some(parent_death_guard);
         self.child = Some(child);
 
@@ -2457,6 +2760,10 @@ impl SandboxImpl for LinuxSandbox {
         Ok(Some(code))
     }
 
+    fn take_proxy_listener(&mut self) -> Option<std::net::TcpListener> {
+        self.proxy_listener.take()
+    }
+
     fn destroy(&mut self) -> Result<(), SandboxError> {
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
@@ -2496,16 +2803,14 @@ async fn wait_child_with_timeout(
     timeout_sec: Option<u64>,
 ) -> Result<std::process::ExitStatus, io::Error> {
     let pid = child.id() as i32;
-    let mut wait_task = tokio::task::spawn_blocking(move || child.wait());
-
     let Some(timeout_sec) = timeout_sec else {
-        return join_child_wait(wait_task.await);
+        return wait_child_exit(&mut child).await;
     };
 
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_sec));
     tokio::pin!(timeout);
     tokio::select! {
-        result = &mut wait_task => join_child_wait(result),
+        result = wait_child_exit(&mut child) => result,
         _ = &mut timeout => {
             tracing::warn!("sandbox child pid={pid} exceeded timeout of {timeout_sec}s");
             unsafe {
@@ -2513,8 +2818,8 @@ async fn wait_child_with_timeout(
                 libc::kill(-pid, libc::SIGKILL);
             }
             let reap_grace = std::time::Duration::from_secs(POST_TIMEOUT_REAP_GRACE_SEC);
-            match tokio::time::timeout(reap_grace, &mut wait_task).await {
-                Ok(result) => join_child_wait(result),
+            match tokio::time::timeout(reap_grace, wait_child_exit(&mut child)).await {
+                Ok(result) => result,
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -2526,10 +2831,48 @@ async fn wait_child_with_timeout(
     }
 }
 
-fn join_child_wait(
-    result: Result<Result<std::process::ExitStatus, io::Error>, tokio::task::JoinError>,
-) -> Result<std::process::ExitStatus, io::Error> {
-    result.map_err(|e| io::Error::other(format!("wait task: {e}")))?
+/// Waits for `child` to exit and reaps it. Its pidfd turns readable when it
+/// exits, so the runtime notices the exit without a thread blocked in `wait`.
+async fn wait_child_exit(child: &mut Child) -> Result<std::process::ExitStatus, io::Error> {
+    let pid = child.id();
+    let exited = match connect_attribution::pidfd_open(pid, 0).and_then(|pidfd| {
+        // SAFETY: the AsyncFd owns the pidfd, which stays open until it drops.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(pidfd, tokio::io::Interest::READABLE)
+        }
+        .map_err(io::Error::from)
+    }) {
+        Ok(exited) => exited,
+        Err(_) => {
+            tokio::task::spawn_blocking(move || wait_exited_without_reaping(pid))
+                .await
+                .map_err(|e| io::Error::other(format!("wait task: {e}")))??;
+            return child.try_wait()?.ok_or_else(|| {
+                io::Error::other(format!("child pid={pid} exited but could not be reaped"))
+            });
+        }
+    };
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        exited.readable().await?.clear_ready();
+    }
+}
+
+fn wait_exited_without_reaping(pid: u32) -> Result<(), io::Error> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
 }
 
 fn wait_for_killed_child(child: &mut Child, pid: i32) -> i32 {
@@ -3728,6 +4071,7 @@ mod tests {
                 spec_fd: write_fd,
                 sync_write_fd: write_fd,
                 cgroup_procs_fd: None,
+                listener_channel_fd: None,
             },
         );
 
@@ -4021,6 +4365,7 @@ mod tests {
             ],
             proxy_port: 0,
             proxy_addr: None,
+            proxy_listener_in_sandbox: false,
             connect_attribution: None,
             capture_output: false,
             interactive_terminal: false,
@@ -4638,6 +4983,7 @@ mod tests {
                 env: Vec::new(),
                 proxy_port: 0,
                 proxy_addr: None,
+                proxy_listener_in_sandbox: false,
                 connect_attribution: None,
                 capture_output: false,
                 interactive_terminal: false,
@@ -4657,6 +5003,7 @@ mod tests {
             connect_supervisor: None,
             tmpdir_active: false,
             tmpdir_claim: None,
+            proxy_listener: None,
         }
     }
 

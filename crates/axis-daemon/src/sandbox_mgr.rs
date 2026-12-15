@@ -633,6 +633,7 @@ fn start_managed_sandbox(input: StartManagedSandboxArgs) -> Result<ManagedSandbo
         env: all_env.clone(),
         proxy_port: proxy_addr.map(|addr| addr.port()).unwrap_or(0),
         proxy_addr,
+        proxy_listener_in_sandbox: false,
         connect_attribution,
         capture_output: true,
         interactive_terminal: false,
@@ -1009,6 +1010,9 @@ async fn start_proxy_for_sandbox(
 
     let mut proxy = AxisProxy::new(proxy_config).map_err(|e| format!("proxy init: {e}"))?;
     let proxy_addr = proxy.bind().await.map_err(|e| format!("proxy bind: {e}"))?;
+    proxy
+        .ensure_policy_engine()
+        .map_err(|e| format!("proxy init: {e}"))?;
     let proxy_peer = proxy.sandbox_process_peer();
 
     tracing::info!("sandbox {id}: proxy on {proxy_addr}");
@@ -1342,6 +1346,7 @@ fn contained_exec_config_from(input: ContainedExecConfigInput<'_>) -> SandboxCon
         env: env.to_vec(),
         proxy_port: proxy_addr.map(|addr| addr.port()).unwrap_or(0),
         proxy_addr,
+        proxy_listener_in_sandbox: false,
         connect_attribution,
         capture_output: true,
         interactive_terminal: false,

@@ -44,6 +44,11 @@ pub struct SandboxConfig {
     pub env: Vec<(String, String)>,
     pub proxy_port: u16,
     pub proxy_addr: Option<std::net::SocketAddr>,
+    /// The caller serves a proxy listener that the backend may create inside
+    /// the sandbox's own network namespace instead of the one at
+    /// `proxy_addr` (see `Sandbox::take_proxy_listener`). Only a caller that
+    /// starts its proxy after `Sandbox::start` can set this.
+    pub proxy_listener_in_sandbox: bool,
     pub connect_attribution: Option<ConnectAttributionStore>,
     /// Capture stdout/stderr to files in workspace (for daemon mode).
     /// When false, child inherits parent's stdio (for standalone/run mode).
@@ -303,6 +308,14 @@ impl Sandbox {
         self.pty_read = self.inner.take_pty_read();
         self.status = SandboxStatus::Running;
         Ok(())
+    }
+
+    /// The proxy listener the backend created inside the sandbox's network
+    /// namespace, if `SandboxConfig::proxy_listener_in_sandbox` let it. The
+    /// caller's proxy must serve this listener instead of its own: the sandbox
+    /// can reach no other.
+    pub fn take_proxy_listener(&mut self) -> Option<std::net::TcpListener> {
+        self.inner.take_proxy_listener()
     }
 
     /// Wait for the sandboxed process to exit. Returns the exit code.
@@ -1079,6 +1092,22 @@ pub fn proxy_bind_addr(id: SandboxId, policy: &Policy, port: u16) -> std::net::S
     std::net::SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// Starts the netns helper of sandbox `id` before `Sandbox::create`, when the
+/// sandbox will launch through it with its proxy listener inside the sandbox
+/// (`SandboxConfig::proxy_listener_in_sandbox`), so that the helper's startup
+/// overlaps the creation. The helper runs nothing until `Sandbox::start` for
+/// `id` sends it the launch with `working_dir` as the working directory, and
+/// exits when this process exits first. Only an explicit `axis_native`
+/// provider qualifies, which needs no backend probe to decide.
+pub fn prelaunch_netns_helper(id: SandboxId, policy: &Policy, working_dir: &Path) {
+    #[cfg(target_os = "linux")]
+    if policy.runtime.provider == RuntimeProvider::AxisNative {
+        crate::linux::prelaunch_netns_helper(id, policy, working_dir);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (id, policy, working_dir);
+}
+
 /// Whether `policy` runs strict proxy on MXC's private network: MXC is the
 /// backend and AXIS cannot build the host network namespace itself.
 #[cfg(target_os = "linux")]
@@ -1125,6 +1154,11 @@ pub(crate) trait SandboxImpl: Send {
 
     /// Take ConPTY read handle (Windows only — provides merged TTY output).
     fn take_pty_read(&mut self) -> Option<std::fs::File> {
+        None
+    }
+
+    /// Take the proxy listener created inside the sandbox network namespace.
+    fn take_proxy_listener(&mut self) -> Option<std::net::TcpListener> {
         None
     }
 
@@ -1294,6 +1328,7 @@ mod tests {
             env: Vec::new(),
             proxy_port: 0,
             proxy_addr: None,
+            proxy_listener_in_sandbox: false,
             connect_attribution: None,
             capture_output: false,
             interactive_terminal: false,

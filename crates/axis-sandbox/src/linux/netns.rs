@@ -16,7 +16,7 @@ use axis_core::types::SandboxId;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::str::FromStr;
@@ -31,7 +31,11 @@ const AXIS_NETNS_HELPER_PATH: &str = "/usr/libexec/axis/axis-netns-helper";
 const HELPER_CHECK_UNIX_CONNECT_SUPERVISION: &str = "unix-connect-supervision";
 const HELPER_STATE_DIR: &str = "/run/axis/netns";
 const HELPER_SYNC_OK: &str = "OK\n";
+pub(crate) const HELPER_EXITED_BEFORE_STATUS: &str = "helper exited before reporting setup status";
 const MAX_ACTIVE_HELPER_NETNS_PER_UID: usize = 32;
+/// Lock files in `HELPER_STATE_DIR` that count live loopback launches.
+const LOOPBACK_SLOT_PREFIX: &str = ".loopback-";
+const PROXY_LISTEN_BACKLOG: libc::c_int = 1024;
 const HELPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_COMMAND_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -39,6 +43,7 @@ const HELPER_PAYLOAD_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 const HOST_VETH_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const HELPER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+const HELPER_STATE_LOCK_FIRST_RETRY: Duration = Duration::from_micros(50);
 const HELPER_EXIT_ALREADY_COMPLETED: i32 = 10;
 const HELPER_CONTROL_PLANE_MIN_NOFILE: libc::rlim_t = 64;
 const HELPER_CONTROL_PLANE_MIN_FSIZE: libc::rlim_t = 1024 * 1024;
@@ -1110,6 +1115,12 @@ pub fn helper_available() -> bool {
     false
 }
 
+/// Whether a root-owned helper executable is installed, without running it.
+/// A launch through it still fails if it is too old for the requested action.
+pub fn helper_installed() -> bool {
+    safe_root_executable(helper_path())
+}
+
 fn helper_check(helper: &std::path::Path, args: &[&str]) -> bool {
     Command::new(helper)
         .args(args)
@@ -1270,7 +1281,7 @@ fn read_helper_sync_with_timeout(read_fd: RawFd, timeout: Duration) -> Result<()
     } else if let Some(error) = message.strip_prefix("ERR ") {
         Err(error.trim_end().to_string())
     } else if message.is_empty() {
-        Err("helper exited before reporting setup status".into())
+        Err(HELPER_EXITED_BEFORE_STATUS.into())
     } else {
         Err(format!("invalid helper setup status: {message:?}"))
     }
@@ -1438,6 +1449,15 @@ fn run_helper_from_args(args: &[String]) -> Result<HelperCommandOutcome, String>
         NetnsCommandPaths::fixed_system_paths()?;
         return Ok(HelperCommandOutcome::Success);
     }
+    if matches!(
+        action,
+        HelperAction::LaunchLoopback { .. } | HelperAction::LaunchLoopbackDeferred { .. }
+    ) {
+        // Runs no system tool, so it does not need their fixed paths.
+        ensure_helper_privileged()?;
+        set_no_new_privs()?;
+        return run_loopback_launch(action);
+    }
     let mut runner = PrivilegedCommandRunner::new()?;
     let paths = runner.paths.clone();
     run_helper_action_with_runner(action, &paths, &mut runner)
@@ -1493,7 +1513,36 @@ fn run_helper_action_with_runner(
             )?;
             Ok(HelperCommandOutcome::Success)
         }
+        HelperAction::LaunchLoopback { .. } | HelperAction::LaunchLoopbackDeferred { .. } => {
+            run_loopback_launch(action)
+        }
     }
+}
+
+fn run_loopback_launch(action: HelperAction) -> Result<HelperCommandOutcome, String> {
+    let (request, listener_channel_fd) = match action {
+        HelperAction::LaunchLoopback {
+            request,
+            listener_channel_fd,
+        } => (request, listener_channel_fd),
+        HelperAction::LaunchLoopbackDeferred {
+            sandbox_id,
+            sync_fd,
+            owner_guard_fd,
+            listener_channel_fd,
+        } => (
+            receive_deferred_loopback_launch(
+                sandbox_id,
+                sync_fd,
+                owner_guard_fd,
+                listener_channel_fd,
+            )?,
+            listener_channel_fd,
+        ),
+        other => return Err(format!("not a loopback launch: {other:?}")),
+    };
+    launch_loopback_with_helper_action(request, listener_channel_fd)?;
+    Ok(HelperCommandOutcome::Success)
 }
 
 fn destroy_with_runner_and_paths(
@@ -1536,6 +1585,21 @@ enum HelperAction {
         cgroup_procs_fd: Option<RawFd>,
         owner_guard_fd: RawFd,
     },
+    /// Launch into a new network namespace that has only loopback, and send
+    /// the proxy listener created there over `listener_channel_fd`.
+    LaunchLoopback {
+        request: HelperLaunchRequest,
+        listener_channel_fd: RawFd,
+    },
+    /// `LaunchLoopback` for a helper started before its launch existed. The
+    /// proxy port, launch spec and cgroup arrive over `listener_channel_fd`
+    /// once AXIS has finished its own checks; until then the helper waits.
+    LaunchLoopbackDeferred {
+        sandbox_id: SandboxId,
+        sync_fd: RawFd,
+        owner_guard_fd: RawFd,
+        listener_channel_fd: RawFd,
+    },
 }
 
 fn parse_helper_action(args: &[String]) -> Result<HelperAction, String> {
@@ -1576,14 +1640,93 @@ fn parse_helper_action(args: &[String]) -> Result<HelperAction, String> {
                 owner_guard_fd,
             })
         }
-        "check" | "destroy" | "destroy-token" | "launch" => Err(helper_usage()),
+        "launch-loopback" if args.len() == 8 => Ok(HelperAction::LaunchLoopback {
+            request: HelperLaunchRequest {
+                sandbox_id: parse_canonical_sandbox_id(&args[1])?,
+                proxy_port: parse_proxy_port(&args[2])?,
+                spec_fd: parse_fd_arg("spec fd", &args[3])?,
+                sync_fd: parse_fd_arg("sync fd", &args[4])?,
+                cgroup_procs_fd: parse_optional_fd_arg("cgroup procs fd", &args[5])?,
+                owner_guard_fd: parse_fd_arg("owner guard fd", &args[6])?,
+            },
+            listener_channel_fd: parse_fd_arg("listener channel fd", &args[7])?,
+        }),
+        "launch-loopback-deferred" if args.len() == 5 => Ok(HelperAction::LaunchLoopbackDeferred {
+            sandbox_id: parse_canonical_sandbox_id(&args[1])?,
+            sync_fd: parse_fd_arg("sync fd", &args[2])?,
+            owner_guard_fd: parse_fd_arg("owner guard fd", &args[3])?,
+            listener_channel_fd: parse_fd_arg("listener channel fd", &args[4])?,
+        }),
+        "check"
+        | "destroy"
+        | "destroy-token"
+        | "launch"
+        | "launch-loopback"
+        | "launch-loopback-deferred" => Err(helper_usage()),
         other => Err(format!("unknown action '{other}'; {}", helper_usage())),
     }
 }
 
 fn helper_usage() -> String {
-    "usage: axis-netns-helper check [unix-connect-supervision] | destroy <sandbox-uuid> | destroy-token <sandbox-uuid> <token> | launch <sandbox-uuid> <proxy-port> <spec-fd> <sync-fd> <cgroup-procs-fd-or--1> <owner-guard-fd>"
+    "usage: axis-netns-helper check [unix-connect-supervision] | destroy <sandbox-uuid> | destroy-token <sandbox-uuid> <token> | launch <sandbox-uuid> <proxy-port> <spec-fd> <sync-fd> <cgroup-procs-fd-or--1> <owner-guard-fd> | launch-loopback <sandbox-uuid> <proxy-port> <spec-fd> <sync-fd> <cgroup-procs-fd-or--1> <owner-guard-fd> <listener-channel-fd> | launch-loopback-deferred <sandbox-uuid> <sync-fd> <owner-guard-fd> <listener-channel-fd>"
         .into()
+}
+
+/// The deferred launch message after the launch spec fd: the proxy port,
+/// big-endian, and whether a cgroup procs fd follows the spec fd.
+pub(super) fn deferred_launch_message(proxy_port: u16, cgroup: bool) -> [u8; 3] {
+    let [high, low] = proxy_port.to_be_bytes();
+    [high, low, u8::from(cgroup)]
+}
+
+/// Waits for the launch AXIS sends a `launch-loopback-deferred` helper. AXIS
+/// closing the channel instead, as when it fails or exits first, ends the
+/// helper before it has run anything.
+fn receive_deferred_loopback_launch(
+    sandbox_id: SandboxId,
+    sync_fd: RawFd,
+    owner_guard_fd: RawFd,
+    listener_channel_fd: RawFd,
+) -> Result<HelperLaunchRequest, String> {
+    let (payload, fds) = super::connect_attribution::recv_fds(listener_channel_fd, 3, 2)
+        .map_err(|e| format!("receive deferred launch: {e}"))?;
+    let (proxy_port, cgroup) = parse_deferred_launch_message(&payload, fds.len())?;
+    let mut fds = fds.into_iter().map(IntoRawFd::into_raw_fd);
+    let spec_fd = fds.next().expect("the message has a spec fd");
+    let cgroup_procs_fd = if cgroup { fds.next() } else { None };
+    Ok(HelperLaunchRequest {
+        sandbox_id,
+        proxy_port,
+        spec_fd,
+        sync_fd,
+        cgroup_procs_fd,
+        owner_guard_fd,
+    })
+}
+
+fn parse_deferred_launch_message(payload: &[u8], fds: usize) -> Result<(u16, bool), String> {
+    let &[high, low, cgroup] = payload else {
+        return Err(format!(
+            "deferred launch message has {} bytes, not 3",
+            payload.len()
+        ));
+    };
+    let proxy_port = u16::from_be_bytes([high, low]);
+    if proxy_port == 0 {
+        return Err("proxy port must be non-zero".into());
+    }
+    let cgroup = match cgroup {
+        0 => false,
+        1 => true,
+        other => return Err(format!("deferred launch cgroup flag {other} is not 0 or 1")),
+    };
+    let expected = 1 + usize::from(cgroup);
+    if fds != expected {
+        return Err(format!(
+            "deferred launch message carries {fds} fds, not {expected}"
+        ));
+    }
+    Ok((proxy_port, cgroup))
 }
 
 fn parse_canonical_sandbox_id(value: &str) -> Result<SandboxId, String> {
@@ -1635,6 +1778,7 @@ fn validate_helper_launch_fds(
     sync_fd: RawFd,
     cgroup_procs_fd: Option<RawFd>,
     owner_guard_fd: RawFd,
+    listener_channel_fd: Option<RawFd>,
 ) -> Result<(), String> {
     let mut fds = vec![
         ("spec", spec_fd),
@@ -1643,6 +1787,9 @@ fn validate_helper_launch_fds(
     ];
     if let Some(fd) = cgroup_procs_fd {
         fds.push(("cgroup procs", fd));
+    }
+    if let Some(fd) = listener_channel_fd {
+        fds.push(("listener channel", fd));
     }
     for (index, (label, fd)) in fds.iter().enumerate() {
         if let Some((other_label, _)) = fds[..index].iter().find(|(_, other_fd)| other_fd == fd) {
@@ -1729,6 +1876,7 @@ fn ensure_owner_guard_alive(fd: RawFd) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HelperLaunchRequest {
     sandbox_id: SandboxId,
     proxy_port: u16,
@@ -1736,6 +1884,225 @@ struct HelperLaunchRequest {
     sync_fd: RawFd,
     cgroup_procs_fd: Option<RawFd>,
     owner_guard_fd: RawFd,
+}
+
+/// Like `launch_with_helper_action`, but the payload gets a new network
+/// namespace with only loopback instead of a named one with veth, route and
+/// firewall: no command runs and no state is written. The payload's network
+/// namespace and its proxy listener close with it and with the caller.
+fn launch_loopback_with_helper_action(
+    request: HelperLaunchRequest,
+    listener_channel_fd: RawFd,
+) -> Result<(), String> {
+    let HelperLaunchRequest {
+        sandbox_id,
+        proxy_port,
+        spec_fd,
+        sync_fd,
+        cgroup_procs_fd,
+        owner_guard_fd,
+    } = request;
+    validate_helper_launch_fds(
+        spec_fd,
+        sync_fd,
+        cgroup_procs_fd,
+        owner_guard_fd,
+        Some(listener_channel_fd),
+    )?;
+    let spec = read_launch_spec(spec_fd)?;
+    validate_owner_pidfd(owner_guard_fd)?;
+    ensure_owner_guard_alive(owner_guard_fd)?;
+    let owner = helper_owner();
+    validate_launch_spec(sandbox_id, proxy_port, &spec)?;
+    if let Some(fd) = cgroup_procs_fd {
+        validate_cgroup_procs_fd(fd, sandbox_id)?;
+    }
+    ensure_helper_launch_authorized(owner)?;
+    let bypass_log_prefix = super::bypass_audit::bypass_log_prefix(sandbox_id);
+    // Held, also by the PID namespace init, until the payload has exited.
+    let _slot = acquire_loopback_launch_slot(owner.uid, owner_guard_fd)?;
+
+    let payload_boundary = match spawn_payload_namespace(
+        sandbox_id,
+        PayloadNetwork::Loopback {
+            proxy_port,
+            listener_channel_fd,
+            bypass_log_prefix: &bypass_log_prefix,
+        },
+        owner,
+        cgroup_procs_fd,
+        owner_guard_fd,
+        sync_fd,
+        &spec,
+    ) {
+        Ok(boundary) => boundary,
+        Err(e) => {
+            write_helper_error(sync_fd, &e);
+            return Err(e);
+        }
+    };
+
+    close_fds(&[sync_fd, listener_channel_fd]);
+    if let Some(fd) = cgroup_procs_fd {
+        close_fds(&[fd]);
+    }
+    let (exit_code, owner_death_error) =
+        wait_for_helper_child_or_owner_death(payload_boundary.pid, owner_guard_fd);
+    let lifecycle_failed = owner_death_error.is_some();
+    if let Some(error) = owner_death_error {
+        tracing::warn!("netns helper owner-death termination encountered an error: {error}");
+    }
+    close_fds(&[owner_guard_fd]);
+    std::process::exit(if lifecycle_failed { 125 } else { exit_code });
+}
+
+/// Takes a loopback launch slot of the owner if the owner's named helper
+/// namespaces and live loopback launches stay within
+/// `MAX_ACTIVE_HELPER_NETNS_PER_UID` together.
+fn acquire_loopback_launch_slot(
+    owner_uid: u32,
+    owner_guard_fd: RawFd,
+) -> Result<LoopbackSlots, String> {
+    ensure_helper_state_dir()?;
+    let state_dir = std::path::Path::new(HELPER_STATE_DIR);
+    // `enforce_active_namespace_quota_locked` counts held slots under the
+    // same lock.
+    let _state_lock = lock_helper_state_dir(owner_guard_fd, HELPER_STATE_LOCK_TIMEOUT)?;
+    let named = count_active_namespace_entries(state_dir, owner_uid)?;
+    let slots = LoopbackSlots::open(state_dir, owner_uid, true)?
+        .ok_or_else(|| "helper loopback slots were not created".to_string())?;
+    match slots.take(MAX_ACTIVE_HELPER_NETNS_PER_UID.saturating_sub(named))? {
+        Some(_) => Ok(slots),
+        None => Err(format!(
+            "helper netns quota exceeded for UID {owner_uid}: limit {MAX_ACTIVE_HELPER_NETNS_PER_UID}"
+        )),
+    }
+}
+
+/// The loopback launches of one UID, each holding a write lock on one byte of
+/// `<state dir>/.loopback-<uid>`. The locks are open file description (OFD)
+/// locks: the PID namespace init shares the description, so a slot stays
+/// held until the helper and the init have both exited, however they exit.
+struct LoopbackSlots {
+    file: std::fs::File,
+}
+
+impl LoopbackSlots {
+    fn open(
+        state_dir: &std::path::Path,
+        owner_uid: u32,
+        create: bool,
+    ) -> Result<Option<Self>, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = state_dir.join(format!("{LOOPBACK_SLOT_PREFIX}{owner_uid}"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => Ok(Some(Self { file })),
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "open helper loopback slots '{}': {e}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Locks the first free slot if, with it, at most `limit` slots are held.
+    fn take(&self, limit: usize) -> Result<Option<usize>, String> {
+        let mut taken = None;
+        let mut held_by_others = 0;
+        for slot in 0..MAX_ACTIVE_HELPER_NETNS_PER_UID {
+            match self.lock(libc::F_OFD_SETLK, libc::F_WRLCK, slot, 1) {
+                Ok(_) => {
+                    taken = Some(slot);
+                    break;
+                }
+                Err(libc::EAGAIN | libc::EACCES) => held_by_others += 1,
+                Err(errno) => return Err(Self::lock_error(errno)),
+            }
+        }
+        let Some(slot) = taken else {
+            return Ok(None);
+        };
+        held_by_others += self.held_by_others_in(slot + 1, MAX_ACTIVE_HELPER_NETNS_PER_UID)?;
+        if held_by_others < limit {
+            return Ok(Some(slot));
+        }
+        self.lock(libc::F_OFD_SETLK, libc::F_UNLCK, slot, 1)
+            .map_err(Self::lock_error)?;
+        Ok(None)
+    }
+
+    fn held_by_others(&self) -> Result<usize, String> {
+        self.held_by_others_in(0, MAX_ACTIVE_HELPER_NETNS_PER_UID)
+    }
+
+    /// The slots in `start..end` that other descriptions hold. A query reports
+    /// one conflicting lock, so the slots on either side of it are counted
+    /// with further queries: one query per held slot and gap, not per slot.
+    fn held_by_others_in(&self, start: usize, end: usize) -> Result<usize, String> {
+        if start >= end {
+            return Ok(0);
+        }
+        let conflict = self
+            .lock(libc::F_OFD_GETLK, libc::F_WRLCK, start, end - start)
+            .map_err(Self::lock_error)?;
+        if conflict.l_type == libc::F_UNLCK as libc::c_short {
+            return Ok(0);
+        }
+        let held_start = usize::try_from(conflict.l_start)
+            .map_err(|_| Self::lock_error(libc::EINVAL))?
+            .clamp(start, end);
+        // A length of zero locks through the end of the file.
+        let held_end = match usize::try_from(conflict.l_len) {
+            Ok(0) => end,
+            Ok(len) => held_start.saturating_add(len).min(end),
+            Err(_) => return Err(Self::lock_error(libc::EINVAL)),
+        };
+        if held_end <= held_start {
+            return Err(Self::lock_error(libc::EINVAL));
+        }
+        Ok(held_end - held_start
+            + self.held_by_others_in(start, held_start)?
+            + self.held_by_others_in(held_end, end)?)
+    }
+
+    fn lock(
+        &self,
+        command: libc::c_int,
+        lock_type: libc::c_int,
+        start: usize,
+        len: usize,
+    ) -> Result<libc::flock, i32> {
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = lock_type as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        lock.l_start = start as libc::off_t;
+        lock.l_len = len as libc::off_t;
+        loop {
+            if unsafe { libc::fcntl(self.file.as_raw_fd(), command, &mut lock) } == 0 {
+                return Ok(lock);
+            }
+            match super::current_errno() {
+                libc::EINTR => continue,
+                errno => return Err(errno),
+            }
+        }
+    }
+
+    fn lock_error(errno: i32) -> String {
+        format!(
+            "lock helper loopback slot: {}",
+            std::io::Error::from_raw_os_error(errno)
+        )
+    }
 }
 
 fn launch_with_helper_action(
@@ -1751,7 +2118,7 @@ fn launch_with_helper_action(
         cgroup_procs_fd,
         owner_guard_fd,
     } = request;
-    validate_helper_launch_fds(spec_fd, sync_fd, cgroup_procs_fd, owner_guard_fd)?;
+    validate_helper_launch_fds(spec_fd, sync_fd, cgroup_procs_fd, owner_guard_fd, None)?;
     let spec = read_launch_spec(spec_fd)?;
     validate_owner_pidfd(owner_guard_fd)?;
     ensure_owner_guard_alive(owner_guard_fd)?;
@@ -1786,7 +2153,7 @@ fn launch_with_helper_action(
 
     let payload_boundary = match spawn_payload_namespace(
         sandbox_id,
-        &allocation,
+        PayloadNetwork::Named(&allocation.namespace),
         owner,
         cgroup_procs_fd,
         owner_guard_fd,
@@ -1841,9 +2208,23 @@ fn launch_with_helper_action(
     std::process::exit(if lifecycle_failed { 125 } else { exit_code });
 }
 
+/// The network namespace a helper payload runs in.
+#[derive(Debug, Clone, Copy)]
+enum PayloadNetwork<'a> {
+    /// A named namespace that the helper set up and recorded in its state.
+    Named(&'a str),
+    /// A new namespace with only loopback, in which the PID namespace init
+    /// listens on the proxy port and sends the listener over the channel.
+    Loopback {
+        proxy_port: u16,
+        listener_channel_fd: RawFd,
+        bypass_log_prefix: &'a str,
+    },
+}
+
 fn spawn_payload_namespace(
     sandbox_id: SandboxId,
-    allocation: &ProxyNetnsAllocation,
+    network: PayloadNetwork<'_>,
     owner: HelperOwner,
     cgroup_procs_fd: Option<RawFd>,
     owner_guard_fd: RawFd,
@@ -1852,7 +2233,8 @@ fn spawn_payload_namespace(
 ) -> Result<HelperProcessIdentity, String> {
     let (start_read_fd, start_write_fd) = cloexec_pipe()?;
     let helper_guard_fd = open_self_pidfd()?;
-    let child = match clone_pid_namespace_init() {
+    let new_network = matches!(network, PayloadNetwork::Loopback { .. });
+    let child = match clone_namespace_init(payload_namespace_clone_args(new_network)) {
         Ok(pid) => pid,
         Err(error) => {
             close_fds(&[start_read_fd, start_write_fd, helper_guard_fd]);
@@ -1865,7 +2247,7 @@ fn spawn_payload_namespace(
         run_payload_namespace_init(
             start_read_fd,
             helper_guard_fd,
-            allocation,
+            network,
             owner,
             cgroup_procs_fd,
             sync_fd,
@@ -1876,7 +2258,9 @@ fn spawn_payload_namespace(
     close_fds(&[start_read_fd, helper_guard_fd]);
     let start_result = (|| {
         let identity = read_process_identity(child)?;
-        record_helper_payload_boundary(sandbox_id, identity, owner_guard_fd)?;
+        if let PayloadNetwork::Named(_) = network {
+            record_helper_payload_boundary(sandbox_id, identity, owner_guard_fd)?;
+        }
         ensure_owner_guard_alive(owner_guard_fd)?;
         super::write_all_fd(start_write_fd, &[1]).map_err(|errno| {
             format!(
@@ -1916,7 +2300,10 @@ struct CloneArgs {
 }
 
 fn clone_pid_namespace_init() -> Result<libc::pid_t, String> {
-    let args = payload_namespace_clone_args();
+    clone_namespace_init(payload_namespace_clone_args(false))
+}
+
+fn clone_namespace_init(args: CloneArgs) -> Result<libc::pid_t, String> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_clone3,
@@ -1947,9 +2334,14 @@ fn clone_pid_namespace_error(errno: i32) -> String {
     }
 }
 
-fn payload_namespace_clone_args() -> CloneArgs {
+fn payload_namespace_clone_args(new_network: bool) -> CloneArgs {
+    let network = if new_network {
+        libc::CLONE_NEWNET as u64
+    } else {
+        0
+    };
     CloneArgs {
-        flags: libc::CLONE_NEWPID as u64,
+        flags: libc::CLONE_NEWPID as u64 | network,
         exit_signal: libc::SIGCHLD as u64,
         ..CloneArgs::default()
     }
@@ -2066,7 +2458,7 @@ fn reap_namespace_children_with(
 fn run_payload_namespace_init(
     start_fd: RawFd,
     helper_guard_fd: RawFd,
-    allocation: &ProxyNetnsAllocation,
+    network: PayloadNetwork<'_>,
     owner: HelperOwner,
     cgroup_procs_fd: Option<RawFd>,
     sync_fd: RawFd,
@@ -2089,19 +2481,32 @@ fn run_payload_namespace_init(
     }
     close_fds(&[start_fd]);
 
-    let unix_connect = match helper_unix_connect_supervision(spec, owner) {
-        Ok(Some(roots)) => match super::connect_attribution::SeccompListenerPair::new() {
-            Ok(pair) => Some((roots, pair)),
+    let unix_connect = match helper_unix_connect_supervised(spec) {
+        Ok(true) => match super::connect_attribution::SeccompListenerPair::new() {
+            Ok(pair) => Some(pair),
             Err(error) => {
                 write_helper_error(sync_fd, &format!("unix connect listener channel: {error}"));
                 unsafe { libc::_exit(126) };
             }
         },
-        Ok(None) => None,
+        Ok(false) => None,
         Err(error) => {
             write_helper_error(sync_fd, &error);
             unsafe { libc::_exit(126) };
         }
+    };
+    // The payload applies its isolation while this init readies the network,
+    // and runs its command only once this init releases it.
+    let (payload_start_read, payload_start_write) = match cloexec_pipe() {
+        Ok(fds) => fds,
+        Err(error) => {
+            write_helper_error(sync_fd, &error);
+            unsafe { libc::_exit(126) };
+        }
+    };
+    let namespace = match network {
+        PayloadNetwork::Named(namespace) => Some(namespace),
+        PayloadNetwork::Loopback { .. } => None,
     };
     let payload = unsafe { libc::fork() };
     if payload < 0 {
@@ -2109,14 +2514,28 @@ fn run_payload_namespace_init(
         unsafe { libc::_exit(126) };
     }
     if payload == 0 {
+        close_fds(&[payload_start_write]);
+        if let PayloadNetwork::Loopback {
+            listener_channel_fd,
+            ..
+        } = network
+        {
+            close_fds(&[listener_channel_fd]);
+        }
         if let Err(error) = apply_helper_launch_isolation(
-            &allocation.namespace,
+            namespace,
             owner,
             cgroup_procs_fd,
             spec,
-            unix_connect.as_ref().and_then(|(_, pair)| pair.child_fd()),
+            unix_connect
+                .as_ref()
+                .and_then(super::connect_attribution::SeccompListenerPair::child_fd),
         ) {
             write_helper_error(sync_fd, &error);
+            unsafe { libc::_exit(126) };
+        }
+        // An init that does not release the payload reports why.
+        if wait_for_payload_start(payload_start_read).is_err() {
             unsafe { libc::_exit(126) };
         }
         if let Err(error) = write_helper_ok(sync_fd) {
@@ -2127,21 +2546,66 @@ fn run_payload_namespace_init(
         eprintln!("axis-netns-helper: {error}");
         unsafe { libc::_exit(127) };
     }
+    close_fds(&[payload_start_read]);
+
+    if let PayloadNetwork::Loopback {
+        proxy_port,
+        listener_channel_fd,
+        bypass_log_prefix,
+    } = network
+    {
+        let sent = setup_loopback_network(proxy_port, bypass_log_prefix).and_then(|listener_fd| {
+            let sent =
+                super::connect_attribution::send_listener_fd(listener_channel_fd, listener_fd)
+                    .map_err(|errno| {
+                        format!(
+                            "send proxy listener: {}",
+                            std::io::Error::from_raw_os_error(errno)
+                        )
+                    });
+            close_fds(&[listener_fd]);
+            sent
+        });
+        close_fds(&[listener_channel_fd]);
+        if let Err(error) = sent {
+            unsafe {
+                libc::kill(payload, libc::SIGKILL);
+            }
+            write_helper_error(sync_fd, &error);
+            unsafe { libc::_exit(126) };
+        }
+    }
+    let unix_connect = match unix_connect
+        .map(|pair| helper_unix_connect_roots(spec, owner).map(|roots| (roots, pair)))
+        .transpose()
+    {
+        Ok(unix_connect) => unix_connect,
+        Err(error) => {
+            unsafe {
+                libc::kill(payload, libc::SIGKILL);
+            }
+            write_helper_error(sync_fd, &error);
+            unsafe { libc::_exit(126) };
+        }
+    };
+    // Fails only when the payload has already exited and reported why.
+    let _ = super::write_all_fd(payload_start_write, &[1]);
+    close_fds(&[payload_start_write]);
 
     // Lives until this init exits; a closed listener fails the payload's
-    // connects instead of letting them through.
+    // connects instead of letting them through. Until the supervisor has the
+    // payload's listener, those connects wait in the kernel.
     let _unix_connect_supervisor = unix_connect.map(|(roots, mut pair)| {
         pair.close_child_in_parent();
-        let started = pair.recv_listener_fd().and_then(|listener_fd| {
-            super::connect_attribution::ConnectAttributionSupervisor::start(
-                listener_fd,
-                super::connect_attribution::ConnectSupervisorConfig {
-                    sandbox_id: axis_core::types::SandboxId::new(),
-                    attribution: None,
-                    unix: super::connect_attribution::UnixConnectPolicy::Beneath(roots),
-                },
-            )
-        });
+        let started = super::connect_attribution::ConnectAttributionSupervisor::start_receiving(
+            pair,
+            super::connect_attribution::ConnectSupervisorConfig {
+                sandbox_id: axis_core::types::SandboxId::new(),
+                attribution: None,
+                unix: super::connect_attribution::UnixConnectPolicy::Beneath(roots),
+            },
+            payload,
+        );
         if started.is_err() {
             unsafe {
                 libc::kill(payload, libc::SIGKILL);
@@ -2156,6 +2620,213 @@ fn run_payload_namespace_init(
     }
     let result = reap_namespace_children(payload);
     unsafe { libc::_exit(result.exit_code) };
+}
+
+/// Readies the PID namespace init's new network namespace as a named one is
+/// readied, IPv6 off, loopback up and the firewall in place, and listens for
+/// the proxy on loopback. The namespace has no other interface, so the
+/// listener is all the payload's internet sockets can reach outside itself.
+/// Its default route leads into `lo`, where the firewall logs and refuses
+/// anything not sent to loopback.
+fn setup_loopback_network(proxy_port: u16, bypass_log_prefix: &str) -> Result<RawFd, String> {
+    disable_namespace_ipv6()?;
+    set_loopback_up()?;
+    super::loopback_firewall::install(bypass_log_prefix)?;
+    add_loopback_default_route()?;
+    loopback_proxy_listener(proxy_port)
+}
+
+/// Routes every address off loopback into `lo`, from 127.0.0.1, so that a
+/// connection that skips the proxy reaches the firewall instead of failing its
+/// route lookup unlogged.
+fn add_loopback_default_route() -> Result<(), String> {
+    #[repr(C)]
+    struct RouteMessage {
+        family: u8,
+        dst_len: u8,
+        src_len: u8,
+        tos: u8,
+        table: u8,
+        protocol: u8,
+        scope: u8,
+        kind: u8,
+        flags: u32,
+    }
+    #[repr(C)]
+    struct FourByteAttribute {
+        len: u16,
+        kind: u16,
+        value: [u8; 4],
+    }
+    #[repr(C)]
+    struct NewRouteRequest {
+        header: libc::nlmsghdr,
+        route: RouteMessage,
+        output_interface: FourByteAttribute,
+        preferred_source: FourByteAttribute,
+    }
+
+    let loopback_index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    if loopback_index == 0 {
+        return Err(errno_message("find the loopback interface"));
+    }
+    let attribute = |kind, value| FourByteAttribute {
+        len: std::mem::size_of::<FourByteAttribute>() as u16,
+        kind,
+        value,
+    };
+    let request = NewRouteRequest {
+        header: libc::nlmsghdr {
+            nlmsg_len: std::mem::size_of::<NewRouteRequest>() as u32,
+            nlmsg_type: libc::RTM_NEWROUTE,
+            nlmsg_flags: (libc::NLM_F_REQUEST
+                | libc::NLM_F_ACK
+                | libc::NLM_F_CREATE
+                | libc::NLM_F_EXCL) as u16,
+            nlmsg_seq: 1,
+            nlmsg_pid: 0,
+        },
+        route: RouteMessage {
+            family: libc::AF_INET as u8,
+            dst_len: 0,
+            src_len: 0,
+            tos: 0,
+            table: libc::RT_TABLE_MAIN,
+            protocol: libc::RTPROT_BOOT,
+            scope: libc::RT_SCOPE_LINK,
+            kind: libc::RTN_UNICAST,
+            flags: 0,
+        },
+        output_interface: attribute(libc::RTA_OIF, loopback_index.to_ne_bytes()),
+        preferred_source: attribute(libc::RTA_PREFSRC, Ipv4Addr::LOCALHOST.octets()),
+    };
+
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return Err(errno_message("open route netlink socket"));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let request_len = std::mem::size_of::<NewRouteRequest>();
+    let sent = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            (&request as *const NewRouteRequest).cast(),
+            request_len,
+            0,
+        )
+    };
+    if sent != request_len as isize {
+        return Err(errno_message("send loopback default route"));
+    }
+    // The kernel acknowledges with an NLMSG_ERROR message carrying 0 or -errno.
+    let mut reply = [0u32; 256];
+    let received = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            reply.as_mut_ptr().cast(),
+            std::mem::size_of_val(&reply),
+            0,
+        )
+    };
+    if received < 0 {
+        return Err(errno_message(
+            "receive loopback default route acknowledgement",
+        ));
+    }
+    let header_len = std::mem::size_of::<libc::nlmsghdr>();
+    if (received as usize) < header_len + std::mem::size_of::<libc::c_int>() {
+        return Err("short loopback default route acknowledgement".into());
+    }
+    let header = unsafe { &*reply.as_ptr().cast::<libc::nlmsghdr>() };
+    if header.nlmsg_type != libc::NLMSG_ERROR as u16 {
+        return Err(format!(
+            "unexpected reply type {} to loopback default route",
+            header.nlmsg_type
+        ));
+    }
+    let error = reply[header_len / 4] as libc::c_int;
+    if error != 0 {
+        return Err(format!(
+            "add loopback default route: {}",
+            std::io::Error::from_raw_os_error(-error)
+        ));
+    }
+    Ok(())
+}
+
+fn disable_namespace_ipv6() -> Result<(), String> {
+    use std::io::Write;
+
+    for path in [
+        "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+        "/proc/sys/net/ipv6/conf/default/disable_ipv6",
+    ] {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(mut file) => file
+                .write_all(b"1")
+                .map_err(|e| format!("disable IPv6 through {path}: {e}"))?,
+            // A kernel without IPv6 has none to disable.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("disable IPv6 through {path}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn set_loopback_up() -> Result<(), String> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(errno_message("open loopback control socket"));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, src) in request.ifr_name.iter_mut().zip(b"lo") {
+        *dst = *src as libc::c_char;
+    }
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request) } < 0 {
+        return Err(errno_message("read loopback flags"));
+    }
+    unsafe { request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request) } < 0 {
+        return Err(errno_message("bring loopback up"));
+    }
+    Ok(())
+}
+
+fn loopback_proxy_listener(proxy_port: u16) -> Result<RawFd, String> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(errno_message("open proxy listener"));
+    }
+    let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: proxy_port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    let bound = unsafe {
+        libc::bind(
+            listener.as_raw_fd(),
+            (&addr as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        return Err(errno_message("bind proxy listener"));
+    }
+    if unsafe { libc::listen(listener.as_raw_fd(), PROXY_LISTEN_BACKLOG) } < 0 {
+        return Err(errno_message("listen for proxy connections"));
+    }
+    Ok(std::os::unix::io::IntoRawFd::into_raw_fd(listener))
 }
 
 fn wait_for_payload_start(fd: RawFd) -> Result<(), String> {
@@ -2646,12 +3317,10 @@ fn validate_helper_launch_authorization(real_uid: u32, effective_uid: u32) -> Re
     Ok(())
 }
 
-/// Unix connect supervision for kernels whose Landlock cannot deny Unix connect
-/// to host sockets (see `LinuxSandbox::unix_connect_policy`).
-fn helper_unix_connect_supervision(
-    spec: &HelperLaunchSpec,
-    owner: HelperOwner,
-) -> Result<Option<super::connect_attribution::UnixSocketRoots>, String> {
+/// Whether the payload's Unix connects need supervision: on kernels whose
+/// Landlock cannot deny Unix connect to host sockets (see
+/// `LinuxSandbox::unix_connect_policy`).
+fn helper_unix_connect_supervised(spec: &HelperLaunchSpec) -> Result<bool, String> {
     if spec.launch_kind != HelperLaunchKind::DirectProcess
         || spec
             .process
@@ -2659,12 +3328,16 @@ fn helper_unix_connect_supervision(
             .iter()
             .any(|name| name == "connect")
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let scope = super::landlock::kernel_unix_connect_scope()?;
-    if scope.pathname {
-        return Ok(None);
-    }
+    Ok(!super::landlock::kernel_unix_connect_scope()?.pathname)
+}
+
+/// The sockets a supervised payload may connect to.
+fn helper_unix_connect_roots(
+    spec: &HelperLaunchSpec,
+    owner: HelperOwner,
+) -> Result<super::connect_attribution::UnixSocketRoots, String> {
     let roots = super::landlock::unix_connect_roots(&spec.filesystem, &spec.workspace_dir)?;
     // The payload drops its supplementary groups in `drop_to_owner`.
     let connector = super::connect_attribution::Credentials {
@@ -2673,12 +3346,13 @@ fn helper_unix_connect_supervision(
         groups: Vec::new(),
     };
     super::connect_attribution::UnixSocketRoots::new(&roots, connector)
-        .map(Some)
         .map_err(|e| format!("unix connect supervision: {e}"))
 }
 
+/// `namespace` is the named network namespace to join; `None` keeps the one
+/// the PID namespace init created.
 fn apply_helper_launch_isolation(
-    namespace: &str,
+    namespace: Option<&str>,
     owner: HelperOwner,
     cgroup_procs_fd: Option<RawFd>,
     spec: &HelperLaunchSpec,
@@ -2699,13 +3373,15 @@ fn apply_helper_launch_isolation(
         }
     }
 
-    let netns_fd = enter_netns(namespace)?;
-    let setns_ret = unsafe { libc::setns(netns_fd, libc::CLONE_NEWNET) };
-    unsafe {
-        libc::close(netns_fd);
-    }
-    if setns_ret < 0 {
-        return Err(errno_message("enter network namespace"));
+    if let Some(namespace) = namespace {
+        let netns_fd = enter_netns(namespace)?;
+        let setns_ret = unsafe { libc::setns(netns_fd, libc::CLONE_NEWNET) };
+        unsafe {
+            libc::close(netns_fd);
+        }
+        if setns_ret < 0 {
+            return Err(errno_message("enter network namespace"));
+        }
     }
 
     let prepared_landlock =
@@ -3712,6 +4388,9 @@ where
     O: FnMut(RawFd) -> Result<(), String>,
 {
     let deadline = Instant::now() + timeout;
+    // Holders keep the lock for microseconds, but one may be stopped while
+    // holding it; waiters back off to `HELPER_POLL_INTERVAL` instead of spinning.
+    let mut retry = HELPER_STATE_LOCK_FIRST_RETRY;
     loop {
         owner_alive(owner_guard_fd)?;
         match try_lock(lock_fd) {
@@ -3727,9 +4406,8 @@ where
                         timeout.as_millis()
                     ));
                 }
-                std::thread::sleep(
-                    HELPER_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                );
+                std::thread::sleep(retry.min(deadline.saturating_duration_since(Instant::now())));
+                retry = (retry * 2).min(HELPER_POLL_INTERVAL);
             }
             Err(errno) => {
                 return Err(std::io::Error::from_raw_os_error(errno).to_string());
@@ -3739,7 +4417,12 @@ where
 }
 
 fn enforce_active_namespace_quota_locked(owner_uid: u32) -> Result<(), String> {
-    let active = count_active_namespace_entries(std::path::Path::new(HELPER_STATE_DIR), owner_uid)?;
+    let state_dir = std::path::Path::new(HELPER_STATE_DIR);
+    let loopback = match LoopbackSlots::open(state_dir, owner_uid, false)? {
+        Some(slots) => slots.held_by_others()?,
+        None => 0,
+    };
+    let active = count_active_namespace_entries(state_dir, owner_uid)? + loopback;
 
     if active >= MAX_ACTIVE_HELPER_NETNS_PER_UID {
         Err(format!(
@@ -3766,8 +4449,11 @@ fn count_active_namespace_entries(
                 ));
             }
         };
-        if entry.file_name() == ".lock"
-            || entry.file_name().as_encoded_bytes().starts_with(b".tmp-")
+        let file_name = entry.file_name();
+        let name = file_name.as_encoded_bytes();
+        if name == b".lock"
+            || name.starts_with(b".tmp-")
+            || name.starts_with(LOOPBACK_SLOT_PREFIX.as_bytes())
         {
             continue;
         }
@@ -5007,17 +5693,312 @@ mod tests {
 
     #[test]
     fn helper_launch_fd_validation_rejects_aliases() {
-        assert!(validate_helper_launch_fds(3, 4, None, 5).is_ok());
-        assert!(validate_helper_launch_fds(3, 4, Some(5), 6).is_ok());
+        assert!(validate_helper_launch_fds(3, 4, None, 5, None).is_ok());
+        assert!(validate_helper_launch_fds(3, 4, Some(5), 6, None).is_ok());
+        assert!(validate_helper_launch_fds(3, 4, Some(5), 6, Some(7)).is_ok());
 
         for result in [
-            validate_helper_launch_fds(3, 3, None, 5),
-            validate_helper_launch_fds(3, 4, None, 3),
-            validate_helper_launch_fds(3, 4, Some(3), 5),
-            validate_helper_launch_fds(3, 4, Some(5), 5),
+            validate_helper_launch_fds(3, 3, None, 5, None),
+            validate_helper_launch_fds(3, 4, None, 3, None),
+            validate_helper_launch_fds(3, 4, Some(3), 5, None),
+            validate_helper_launch_fds(3, 4, Some(5), 5, None),
+            validate_helper_launch_fds(3, 4, None, 5, Some(4)),
+            validate_helper_launch_fds(3, 4, Some(6), 5, Some(6)),
         ] {
             assert!(result.unwrap_err().contains("must be distinct"));
         }
+    }
+
+    #[test]
+    fn helper_parses_loopback_launch_with_a_listener_channel() {
+        let launch = [
+            "launch-loopback",
+            "00000000-0000-4000-8000-000000000001",
+            "3128",
+            "3",
+            "4",
+            "-1",
+            "5",
+            "6",
+        ];
+        assert_eq!(
+            parse_helper_action(&strings(launch)).unwrap(),
+            HelperAction::LaunchLoopback {
+                request: HelperLaunchRequest {
+                    sandbox_id: SandboxId::from_str("00000000-0000-4000-8000-000000000001")
+                        .unwrap(),
+                    proxy_port: 3128,
+                    spec_fd: 3,
+                    sync_fd: 4,
+                    cgroup_procs_fd: None,
+                    owner_guard_fd: 5,
+                },
+                listener_channel_fd: 6,
+            }
+        );
+
+        let mut low_channel_fd = launch;
+        low_channel_fd[7] = "2";
+        let mut zero_port = launch;
+        zero_port[2] = "0";
+        for args in [
+            strings(low_channel_fd),
+            strings(zero_port),
+            strings(launch)[..7].to_vec(),
+            strings(["launch", launch[1], "3128", "3", "4", "-1", "5", "6"]),
+        ] {
+            assert!(
+                parse_helper_action(&args).is_err(),
+                "helper args should be rejected: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_parses_a_deferred_loopback_launch() {
+        let launch = [
+            "launch-loopback-deferred",
+            "00000000-0000-4000-8000-000000000001",
+            "4",
+            "5",
+            "6",
+        ];
+        assert_eq!(
+            parse_helper_action(&strings(launch)).unwrap(),
+            HelperAction::LaunchLoopbackDeferred {
+                sandbox_id: SandboxId::from_str("00000000-0000-4000-8000-000000000001").unwrap(),
+                sync_fd: 4,
+                owner_guard_fd: 5,
+                listener_channel_fd: 6,
+            }
+        );
+
+        let mut low_channel_fd = launch;
+        low_channel_fd[4] = "2";
+        let mut invalid_id = launch;
+        invalid_id[1] = "not-a-sandbox-id";
+        for args in [
+            strings(low_channel_fd),
+            strings(invalid_id),
+            strings(launch)[..4].to_vec(),
+            [strings(launch), strings(["7"])].concat(),
+        ] {
+            assert!(
+                parse_helper_action(&args).is_err(),
+                "helper args should be rejected: {args:?}"
+            );
+        }
+    }
+
+    fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        let ret = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, 0, "socketpair: {}", std::io::Error::last_os_error());
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn receive_deferred(channel: &OwnedFd) -> Result<HelperLaunchRequest, String> {
+        receive_deferred_loopback_launch(
+            SandboxId::from_str("00000000-0000-4000-8000-000000000001").unwrap(),
+            4,
+            5,
+            channel.as_raw_fd(),
+        )
+    }
+
+    #[test]
+    fn deferred_launch_arrives_with_its_fds() {
+        let (axis, helper) = seqpacket_pair();
+        let spec = tempfile::tempfile().unwrap();
+        let cgroup = tempfile::tempfile().unwrap();
+        let inode = |fd: RawFd| {
+            let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+            file.metadata().unwrap().ino()
+        };
+
+        super::super::connect_attribution::send_fds(
+            axis.as_raw_fd(),
+            &deferred_launch_message(3128, true),
+            &[spec.as_raw_fd(), cgroup.as_raw_fd()],
+        )
+        .unwrap();
+        let request = receive_deferred(&helper).unwrap();
+        assert_eq!(request.proxy_port, 3128);
+        assert_eq!((request.sync_fd, request.owner_guard_fd), (4, 5));
+        let cgroup_procs_fd = request.cgroup_procs_fd.expect("a cgroup procs fd");
+        assert_eq!(inode(request.spec_fd), inode(spec.as_raw_fd()));
+        assert_eq!(inode(cgroup_procs_fd), inode(cgroup.as_raw_fd()));
+        for fd in [request.spec_fd, cgroup_procs_fd] {
+            assert_ne!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0,
+                "a received fd must not outlive an exec"
+            );
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+
+        super::super::connect_attribution::send_fds(
+            axis.as_raw_fd(),
+            &deferred_launch_message(3128, false),
+            &[spec.as_raw_fd()],
+        )
+        .unwrap();
+        let request = receive_deferred(&helper).unwrap();
+        assert_eq!(request.cgroup_procs_fd, None);
+        assert_eq!(inode(request.spec_fd), inode(spec.as_raw_fd()));
+        drop(unsafe { OwnedFd::from_raw_fd(request.spec_fd) });
+    }
+
+    #[test]
+    fn deferred_launch_rejects_malformed_messages() {
+        let (axis, helper) = seqpacket_pair();
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        let cases: [(&[u8], &[RawFd]); 7] = [
+            (&deferred_launch_message(0, false), &[fd]),
+            (&[0x0c, 0x38, 2], &[fd]),
+            (&deferred_launch_message(3128, true), &[fd]),
+            (&deferred_launch_message(3128, false), &[fd, fd]),
+            (&deferred_launch_message(3128, false), &[]),
+            (&[0x0c, 0x38, 0, 0], &[fd]),
+            (&deferred_launch_message(3128, true), &[fd, fd, fd]),
+        ];
+        for (payload, fds) in cases {
+            super::super::connect_attribution::send_fds(axis.as_raw_fd(), payload, fds).unwrap();
+            assert!(
+                receive_deferred(&helper).is_err(),
+                "deferred launch should be rejected: {payload:?} with {} fds",
+                fds.len()
+            );
+        }
+
+        drop(axis);
+        let error = receive_deferred(&helper).unwrap_err();
+        assert!(error.contains("closed"), "{error}");
+    }
+
+    #[test]
+    fn loopback_slots_share_the_quota_with_named_namespaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            LoopbackSlots::open(directory.path(), 1000, true)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            LoopbackSlots::open(directory.path(), 1000, false)
+                .unwrap()
+                .is_none()
+        );
+
+        let first = open();
+        let second = open();
+        assert_eq!(
+            first.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            second.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(),
+            Some(1)
+        );
+        let observer = LoopbackSlots::open(directory.path(), 1000, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observer.held_by_others().unwrap(), 2);
+
+        // With two slots held, a limit of two leaves no room and takes nothing.
+        let third = open();
+        assert_eq!(third.take(2).unwrap(), None);
+        assert_eq!(observer.held_by_others().unwrap(), 2);
+        assert_eq!(third.take(3).unwrap(), Some(2));
+        assert_eq!(observer.held_by_others().unwrap(), 3);
+
+        // Other UIDs have their own slots.
+        let other = LoopbackSlots::open(directory.path(), 2000, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.held_by_others().unwrap(), 0);
+    }
+
+    #[test]
+    fn loopback_slots_count_held_slots_between_free_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            LoopbackSlots::open(directory.path(), 1000, true)
+                .unwrap()
+                .unwrap()
+        };
+        let mut held: Vec<_> = (0..MAX_ACTIVE_HELPER_NETNS_PER_UID)
+            .map(|slot| {
+                let slots = open();
+                assert_eq!(
+                    slots.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(),
+                    Some(slot)
+                );
+                Some(slots)
+            })
+            .collect();
+        let freed = [0, 1, 5, 6, 7, 20, MAX_ACTIVE_HELPER_NETNS_PER_UID - 1];
+        for slot in freed {
+            let slots = held[slot].take().expect("every slot is held");
+            // Unlocked, not only closed: a fork in a concurrent test can hold
+            // a copy of the fd, and with it the lock.
+            slots
+                .lock(libc::F_OFD_SETLK, libc::F_UNLCK, slot, 1)
+                .unwrap();
+        }
+        let observer = open();
+        let still_held = MAX_ACTIVE_HELPER_NETNS_PER_UID - freed.len();
+        assert_eq!(observer.held_by_others().unwrap(), still_held);
+        assert_eq!(
+            observer.held_by_others_in(2, 8).unwrap(),
+            3,
+            "slots 2, 3 and 4 of 2..8 are held"
+        );
+
+        // The first free slot is taken, and the held ones after it count.
+        assert_eq!(observer.take(still_held).unwrap(), None);
+        assert_eq!(observer.take(still_held + 1).unwrap(), Some(0));
+        let latecomer = open();
+        assert_eq!(latecomer.held_by_others().unwrap(), still_held + 1);
+        assert_eq!(
+            latecomer.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(),
+            Some(1)
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn loopback_slots_fill_up_at_the_per_uid_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let held: Vec<_> = (0..MAX_ACTIVE_HELPER_NETNS_PER_UID)
+            .map(|slot| {
+                let slots = LoopbackSlots::open(directory.path(), 1000, true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    slots.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(),
+                    Some(slot)
+                );
+                slots
+            })
+            .collect();
+        let extra = LoopbackSlots::open(directory.path(), 1000, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extra.take(MAX_ACTIVE_HELPER_NETNS_PER_UID).unwrap(), None);
+        assert_eq!(
+            extra.held_by_others().unwrap(),
+            MAX_ACTIVE_HELPER_NETNS_PER_UID
+        );
+        drop(held);
     }
 
     #[test]
@@ -5488,8 +6469,15 @@ mod tests {
     }
 
     #[test]
+    fn loopback_payload_clone_also_requests_a_new_network_namespace() {
+        let args = payload_namespace_clone_args(true);
+        assert_eq!(args.flags, (libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u64);
+        assert_eq!(args.exit_signal, libc::SIGCHLD as u64);
+    }
+
+    #[test]
     fn payload_clone_requests_a_dedicated_pid_namespace() {
-        let args = payload_namespace_clone_args();
+        let args = payload_namespace_clone_args(false);
         assert_eq!(args.flags, libc::CLONE_NEWPID as u64);
         assert_eq!(args.exit_signal, libc::SIGCHLD as u64);
         assert_eq!(args.pidfd, 0);
@@ -5562,7 +6550,8 @@ mod tests {
             std::fs::read_to_string(repository.join("e2e/linux/test_netns_helper_launch.sh"))
                 .unwrap();
         for required in [
-            "run_helper_lifecycle_case axis_native \"$failure_mode\"",
+            "for launcher in run daemon",
+            "run_helper_lifecycle_case \"$launcher\" \"$failure_mode\"",
             "refused MXC launch still ran its payload",
             "MXC strict proxy launch used the netns helper",
             "MXC strict proxy never launches through the helper",
@@ -5597,6 +6586,7 @@ mod tests {
             "bounded_sudo 5 setcap -r \"$1\"",
             "os.open(\"/dev/kmsg\", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)",
             "audit_log_contains_matching_bypass",
+            "loopback launch left no bypass record in the kernel log",
             "provision_nf_log_all_netns",
             "restore_nf_log_all_netns",
             "net.netfilter.nf_log_all_netns=$1",
@@ -6128,6 +7118,7 @@ mod tests {
         std::fs::set_permissions(&legacy_temp, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(directory.path().join("malformed"), b"1000\nnot-a-token\n").unwrap();
         std::fs::write(directory.path().join(".lock"), b"ignored").unwrap();
+        std::fs::write(directory.path().join(".loopback-1000"), b"").unwrap();
 
         assert_eq!(
             count_active_namespace_entries(directory.path(), 1000).unwrap(),

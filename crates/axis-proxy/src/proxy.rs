@@ -154,9 +154,43 @@ impl ProxyConnectionTimer {
     }
 }
 
+/// The OPA engine, built on first use. Parsing the built-in Rego rules costs
+/// more than the rest of the proxy setup, so a launcher can build it with
+/// `AxisProxy::ensure_policy_engine` while the sandbox starts. A request that
+/// finds the build failed is denied.
+enum PolicyEngineSlot {
+    Unbuilt(Box<Policy>),
+    Ready(Box<PolicyEngine>),
+    Failed(String),
+}
+
+impl PolicyEngineSlot {
+    fn engine(&mut self) -> Result<&mut PolicyEngine, String> {
+        if let Self::Unbuilt(policy) = self {
+            *self = match build_policy_engine(policy) {
+                Ok(engine) => Self::Ready(Box::new(engine)),
+                Err(e) => Self::Failed(e),
+            };
+        }
+        match self {
+            Self::Ready(engine) => Ok(engine),
+            Self::Failed(e) => Err(e.clone()),
+            Self::Unbuilt(_) => unreachable!("built above"),
+        }
+    }
+}
+
+fn build_policy_engine(policy: &Policy) -> Result<PolicyEngine, String> {
+    let mut engine = PolicyEngine::new().map_err(|e| format!("OPA engine init: {e}"))?;
+    engine
+        .load_policy(policy)
+        .map_err(|e| format!("OPA policy load: {e}"))?;
+    Ok(engine)
+}
+
 /// Shared state for the proxy, protected by a Mutex for thread-safe access.
 struct ProxyState {
-    policy_engine: PolicyEngine,
+    policy_engine: PolicyEngineSlot,
     tofu_store: TofuStore,
     audit_log: AuditLog,
     leak_detector: Option<LeakDetector>,
@@ -255,12 +289,7 @@ impl AxisProxy {
             .policy
             .validate()
             .map_err(|error| ProxyError::BindFailed(format!("invalid policy: {error}")))?;
-        // Initialize the OPA policy engine with the sandbox policy.
-        let mut policy_engine = PolicyEngine::new()
-            .map_err(|e| ProxyError::BindFailed(format!("OPA engine init: {e}")))?;
-        policy_engine
-            .load_policy(&config.policy)
-            .map_err(|e| ProxyError::BindFailed(format!("OPA policy load: {e}")))?;
+        let policy_engine = PolicyEngineSlot::Unbuilt(Box::new(config.policy.clone()));
 
         // Initialize leak detector if enabled.
         let leak_detector = if config.enable_leak_detection {
@@ -307,6 +336,16 @@ impl AxisProxy {
         })
     }
 
+    /// Builds the OPA engine unless a request already has. Requests wait for
+    /// the build, so a launcher may call this after starting the sandbox.
+    pub fn ensure_policy_engine(&self) -> Result<(), ProxyError> {
+        let mut st = self.state.lock().unwrap();
+        st.policy_engine
+            .engine()
+            .map(|_| ())
+            .map_err(ProxyError::BindFailed)
+    }
+
     /// Set when this proxy serves only the processes of one sandbox. The
     /// launcher registers that sandbox here once it has started; until then
     /// every client is refused.
@@ -325,6 +364,30 @@ impl AxisProxy {
             self.config.sandbox_id,
         );
         self.listener = Some(listener);
+        Ok(addr)
+    }
+
+    /// Serve `listener`, which the sandbox launch created on loopback inside
+    /// the sandbox's own network namespace, instead of the listener from
+    /// `bind`. Only processes in that namespace can connect to it, so clients
+    /// face no source-address or sandbox-process check.
+    pub fn serve_sandbox_netns_listener(
+        &mut self,
+        listener: std::net::TcpListener,
+    ) -> Result<SocketAddr, ProxyError> {
+        let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            return Err(ProxyError::BindFailed(format!(
+                "sandbox network namespace listener {addr} is not on loopback"
+            )));
+        }
+        listener.set_nonblocking(true)?;
+        self.listener = Some(TcpListener::from_std(listener)?);
+        self.process_peer = None;
+        tracing::info!(
+            "proxy for sandbox {} serving its network namespace listener on {addr}",
+            self.config.sandbox_id,
+        );
         Ok(addr)
     }
 
@@ -651,14 +714,18 @@ async fn handle_connection(
             sandbox_id,
         };
 
-        let decision = st.policy_engine.eval_network(&action).unwrap_or_else(|e| {
-            tracing::error!("OPA eval failed: {e}, defaulting to deny");
-            axis_core::types::PolicyDecision {
-                allowed: false,
-                matched_policy: None,
-                reason: Some(format!("OPA error: {e}")),
-            }
-        });
+        let decision = st
+            .policy_engine
+            .engine()
+            .and_then(|engine| engine.eval_network(&action).map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| {
+                tracing::error!("OPA eval failed: {e}, defaulting to deny");
+                axis_core::types::PolicyDecision {
+                    allowed: false,
+                    matched_policy: None,
+                    reason: Some(format!("OPA error: {e}")),
+                }
+            });
 
         // Audit log the decision.
         st.audit_log
@@ -2333,8 +2400,14 @@ network:
         drop(st);
 
         // Test policy evaluation through the proxy's engine.
+        proxy.ensure_policy_engine().unwrap();
         let mut st = proxy.state.lock().unwrap();
-        let decision = st.policy_engine.eval_network(&action).unwrap();
+        let decision = st
+            .policy_engine
+            .engine()
+            .unwrap()
+            .eval_network(&action)
+            .unwrap();
         assert!(decision.allowed, "expected allow, got: {decision:?}");
         assert_eq!(decision.matched_policy.as_deref(), Some("allowed-api"));
 
@@ -2346,7 +2419,12 @@ network:
             binary_sha256: "unknown".into(),
             sandbox_id: SandboxId::new(),
         };
-        let deny_decision = st.policy_engine.eval_network(&deny_action).unwrap();
+        let deny_decision = st
+            .policy_engine
+            .engine()
+            .unwrap()
+            .eval_network(&deny_action)
+            .unwrap();
         assert!(
             !deny_decision.allowed,
             "expected deny, got: {deny_decision:?}"

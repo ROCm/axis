@@ -1321,6 +1321,103 @@ assert_helper_lifecycle_cleanup() {
     fi
 }
 
+# Fails unless the processes listed in $1 ("<pid> <start time>" lines) and the
+# helper $2, started at $3, are gone within 10 seconds, and no helper state has
+# appeared since the snapshot in $4. Writes the current snapshot to $5.
+assert_loopback_lifecycle_cleanup() {
+    local payload_pids_file="$1"
+    local helper_pid="$2"
+    local helper_start_time="$3"
+    local before_states="$4"
+    local current_states="$5"
+    local identities="${payload_pids_file}.with-helper"
+    local survivor=""
+    local probe_status=0
+    {
+        cat "$payload_pids_file"
+        printf '%s %s\n' "$helper_pid" "$helper_start_time"
+    } >"$identities"
+    for _ in $(seq 1 100); do
+        survivor=""
+        while read -r pid start_time; do
+            [ -n "$pid" ] || continue
+            probe_status=0
+            process_identity_matches "$pid" "$start_time" || probe_status=$?
+            if [ "$probe_status" -eq 0 ]; then
+                survivor="$pid $start_time"
+                break
+            elif [ "$probe_status" -ne 1 ]; then
+                return 1
+            fi
+        done <"$identities"
+        [ -n "$survivor" ] || break
+        sleep 0.1
+    done
+    if [ -n "$survivor" ]; then
+        echo "ERROR: process survived loopback lifecycle cleanup: $survivor"
+        return 1
+    fi
+    snapshot_helper_states "$current_states"
+    if [ -n "$(comm -13 "$before_states" "$current_states")" ]; then
+        echo "ERROR: loopback lifecycle left helper state"
+        comm -13 "$before_states" "$current_states"
+        return 1
+    fi
+    local stale_temp=""
+    stale_temp="$(bounded_sudo 5 find /run/axis/netns -mindepth 1 -maxdepth 1 \
+        -name ".tmp-u$(id -u)-*" -print -quit)"
+    if [ -n "$stale_temp" ]; then
+        echo "ERROR: attributable helper state temp survived lifecycle cleanup: $stale_temp"
+        return 1
+    fi
+}
+
+host_link_names() {
+    # shellcheck disable=SC2016 # The awk field expression is literal.
+    bounded 5 ip -o link show | bounded 2 awk -F ': ' '{ sub(/@.*/, "", $2); print $2 }' |
+        bounded 2 sort
+}
+
+# Prints the PID of the only child of process $1 named $2, and fails unless
+# exactly one child has that name.
+only_child_named() {
+    local listing=""
+    local children=""
+    listing="$(bounded 2 ps -o pid=,comm= --ppid "$1")" || true
+    # shellcheck disable=SC2016 # The awk field expression is literal.
+    children="$(bounded 2 awk -v name="$2" '$2 == name { print $1 }' <<<"$listing")"
+    if [ -z "$children" ] || [ "$(wc -l <<<"$children")" -ne 1 ]; then
+        return 1
+    fi
+    printf '%s\n' "$children"
+}
+
+# Prints "<pid> <start time>" for each process in the network namespace of
+# process $1, and fails if that is the host network namespace.
+sandbox_netns_member_identities() {
+    bounded_sudo 5 python3 - "$1" <<'PY'
+import os
+import sys
+
+pid = sys.argv[1]
+namespace = os.readlink(f"/proc/{pid}/ns/net")
+if namespace == os.readlink("/proc/1/ns/net"):
+    print(f"ERROR: process {pid} runs in the host network namespace", file=sys.stderr)
+    raise SystemExit(2)
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    try:
+        if os.readlink(f"/proc/{name}/ns/net") != namespace:
+            continue
+        with open(f"/proc/{name}/stat") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+    except OSError:
+        continue
+    print(name, fields[19])
+PY
+}
+
 # shellcheck disable=SC2317,SC2329 # Invoked indirectly by the per-case EXIT trap.
 cleanup_helper_lifecycle_case() {
     local original_status=$?
@@ -1334,6 +1431,7 @@ cleanup_helper_lifecycle_case() {
     local _current_states="$8"
     local owner_start_time="$9"
     local helper_start_time="${10}"
+    local launcher="${11}"
     local cleanup_failed=0
     local probe_status=0
     set +e
@@ -1372,7 +1470,7 @@ cleanup_helper_lifecycle_case() {
             esac
             cleanup_failed=1
         fi
-    elif [ "$original_status" -ne 0 ]; then
+    elif [ "$original_status" -ne 0 ] && [ "$launcher" = daemon ]; then
         echo "ERROR: lifecycle case failed before resource ownership could be identified; refusing name-only cleanup" >&2
     fi
     if ! rm -f "$socket_path"; then
@@ -1388,16 +1486,20 @@ cleanup_helper_lifecycle_case() {
     fi
 }
 
+# `run`: `axis run` owns the helper, which launches into a namespace that has
+# only loopback. `daemon`: axisd owns it, and it launches into a named
+# namespace with a veth pair and firewall.
 run_helper_lifecycle_case() (
-    local provider="$1"
+    local launcher="$1"
     local failure_mode="$2"
-    local case_name="${provider}-${failure_mode}"
+    local case_name="${launcher}-${failure_mode}"
     local case_root="${TMP_ROOT}/lifecycle-${case_name}"
     local workspace="${case_root}/workspace"
     local policy="${case_root}/policy.yaml"
     local output="${case_root}/axis.out"
     local before_states="${case_root}/states.before"
     local current_states="${case_root}/states.current"
+    local before_links="${case_root}/links.before"
     local raw_payload_pids="${case_root}/payload-host-pids.raw"
     local payload_pids="${case_root}/payload-host-pids"
     local socket_path="/tmp/axis-helper-lifecycle-${case_name}-$$.sock"
@@ -1408,28 +1510,52 @@ run_helper_lifecycle_case() (
     local sandbox_id=""
     local namespace=""
     local veth_name=""
-    trap 'cleanup_helper_lifecycle_case "$owner_pid" "$helper_pid" "$sandbox_id" "$namespace" "$veth_name" "$socket_path" "$before_states" "$current_states" "$owner_start_time" "$helper_start_time"' EXIT
+    trap 'cleanup_helper_lifecycle_case "$owner_pid" "$helper_pid" "$sandbox_id" "$namespace" "$veth_name" "$socket_path" "$before_states" "$current_states" "$owner_start_time" "$helper_start_time" "$launcher"' EXIT
     mkdir -p "$workspace"
     # The helper launches only the native backend.
-    write_proxy_policy "$policy" "helper-lifecycle-${case_name}" 9 "$provider" 1
+    write_proxy_policy "$policy" "helper-lifecycle-${case_name}" 9 axis_native 1
     snapshot_helper_states "$before_states"
+    host_link_names >"$before_links"
 
-    (
-        cd "$workspace"
-        exec env AXIS_SOCKET="$socket_path" "$AXIS_RELEASE" --socket "$socket_path" \
-            run --policy "$policy" -- "$PYTHON_BIN" -c "$LIFECYCLE_PROBE"
-    ) >"$output" 2>&1 &
-    owner_pid=$!
-    owner_start_time="$(process_start_time "$owner_pid")"
-
-    if ! sandbox_id="$(wait_for_new_helper_state "$before_states" "$current_states" "$owner_pid" "$owner_start_time")"; then
-        echo "ERROR: $case_name did not create helper state"
-        cat "$output"
-        return 1
-    fi
-    local state_path="/run/axis/netns/${sandbox_id}"
-    namespace="axis-${sandbox_id}"
-    veth_name="axh$(tr -d '-' <<<"$sandbox_id" | cut -c1-12)"
+    case "$launcher" in
+        run)
+            (
+                cd "$workspace"
+                exec env AXIS_SOCKET="$socket_path" "$AXIS_RELEASE" --socket "$socket_path" \
+                    run --policy "$policy" -- "$PYTHON_BIN" -c "$LIFECYCLE_PROBE"
+            ) >"$output" 2>&1 &
+            owner_pid=$!
+            owner_start_time="$(process_start_time "$owner_pid")"
+            ;;
+        daemon)
+            local data_home="${case_root}/xdg"
+            AXIS_LOG_DIR="${case_root}/logs" XDG_DATA_HOME="$data_home" AXIS_SOCKET="$socket_path" \
+                "$AXISD_RELEASE" >"$output" 2>&1 &
+            owner_pid=$!
+            owner_start_time="$(process_start_time "$owner_pid")"
+            if ! wait_for_socket_path "$socket_path"; then
+                echo "ERROR: $case_name axisd did not create its IPC socket"
+                cat "$output"
+                return 1
+            fi
+            local create_output=""
+            local create_status=0
+            create_output="$(bounded 20 "$AXIS_RELEASE" --socket "$socket_path" \
+                create --policy "$policy" -- "$PYTHON_BIN" -c "$LIFECYCLE_PROBE" 2>&1)" ||
+                create_status=$?
+            sandbox_id="$(sed -n 's/^.*Sandbox created: \([0-9a-f-]\{36\}\).*$/\1/p' <<<"$create_output" | head -n1)"
+            if [ "$create_status" -ne 0 ] || [ -z "$sandbox_id" ]; then
+                echo "ERROR: $case_name axisd did not create the sandbox"
+                echo "$create_output"
+                cat "$output"
+                return 1
+            fi
+            namespace="axis-${sandbox_id}"
+            veth_name="axh$(tr -d '-' <<<"$sandbox_id" | cut -c1-12)"
+            workspace="${data_home}/axis/sandboxes/${sandbox_id}"
+            ;;
+        *) echo "ERROR: unknown lifecycle launcher: $launcher"; return 1 ;;
+    esac
 
     for _ in $(seq 1 100); do
         [ -s "$workspace/lifecycle-ready" ] && break
@@ -1461,38 +1587,96 @@ run_helper_lifecycle_case() (
         return 1
     fi
     local probe_status=0
-    namespace_exists "$namespace" || probe_status=$?
-    if [ "$probe_status" -ne 0 ]; then
-        echo "ERROR: $case_name namespace was not present before termination: $namespace"
-        return 1
-    fi
-    probe_status=0
-    host_veth_exists "$veth_name" || probe_status=$?
-    if [ "$probe_status" -ne 0 ]; then
-        echo "ERROR: $case_name host veth was not present before termination: $veth_name"
-        return 1
-    fi
-    local firewall_rules=""
-    firewall_rules="$(bounded_sudo 5 ip netns exec "$namespace" iptables -S OUTPUT)" || return 1
-    if ! grep -Fq -- '-j REJECT' <<<"$firewall_rules"; then
-        echo "ERROR: $case_name firewall deny rule was not present before termination"
-        return 1
-    fi
-    bounded_sudo 5 ip netns pids "$namespace" >"$raw_payload_pids"
-    : >"$payload_pids"
-    while read -r pid; do
-        [ -n "$pid" ] || continue
-        local start_time=""
-        local identity_status=0
-        start_time="$(process_start_time "$pid")" || identity_status=$?
-        if [ "$identity_status" -eq 1 ]; then
-            continue
-        fi
-        if [ "$identity_status" -ne 0 ]; then
-            return 1
-        fi
-        printf '%s %s\n' "$pid" "$start_time" >>"$payload_pids"
-    done <"$raw_payload_pids"
+    case "$launcher" in
+        run)
+            snapshot_helper_states "$current_states"
+            if [ -n "$(comm -13 "$before_states" "$current_states")" ]; then
+                echo "ERROR: $case_name loopback launch created helper state"
+                comm -13 "$before_states" "$current_states"
+                return 1
+            fi
+            local new_links=""
+            new_links="$(host_link_names | comm -13 "$before_links" -)"
+            if [ -n "$new_links" ]; then
+                echo "ERROR: $case_name loopback launch created host links: ${new_links//$'\n'/ }"
+                return 1
+            fi
+            if ! helper_pid="$(only_child_named "$owner_pid" axis-netns-help)"; then
+                echo "ERROR: $case_name could not identify the setuid helper process"
+                return 1
+            fi
+            helper_start_time="$(process_start_time "$helper_pid")"
+            local boundary_pid=""
+            if ! boundary_pid="$(only_child_named "$helper_pid" axis-netns-help)"; then
+                echo "ERROR: $case_name could not identify the helper's PID namespace init"
+                return 1
+            fi
+            local sandbox_links=""
+            sandbox_links="$(bounded_sudo 5 nsenter --net="/proc/${boundary_pid}/ns/net" ip -o link show)"
+            # shellcheck disable=SC2016 # The awk field expression is literal.
+            if [ "$(bounded 2 awk -F ': ' '{ print $2 }' <<<"$sandbox_links")" != "lo" ]; then
+                echo "ERROR: $case_name sandbox network namespace has links besides loopback"
+                echo "$sandbox_links"
+                return 1
+            fi
+            if ! sandbox_netns_member_identities "$boundary_pid" >"$payload_pids"; then
+                echo "ERROR: $case_name could not list the sandbox network namespace"
+                return 1
+            fi
+            ;;
+        daemon)
+            local state_path="/run/axis/netns/${sandbox_id}"
+            helper_state_exists "$state_path" || probe_status=$?
+            if [ "$probe_status" -ne 0 ]; then
+                echo "ERROR: $case_name helper state was not present before termination: $state_path"
+                return 1
+            fi
+            namespace_exists "$namespace" || probe_status=$?
+            if [ "$probe_status" -ne 0 ]; then
+                echo "ERROR: $case_name namespace was not present before termination: $namespace"
+                return 1
+            fi
+            host_veth_exists "$veth_name" || probe_status=$?
+            if [ "$probe_status" -ne 0 ]; then
+                echo "ERROR: $case_name host veth was not present before termination: $veth_name"
+                return 1
+            fi
+            local firewall_rules=""
+            firewall_rules="$(bounded_sudo 5 ip netns exec "$namespace" iptables -S OUTPUT)" || return 1
+            if ! grep -Fq -- '-j REJECT' <<<"$firewall_rules"; then
+                echo "ERROR: $case_name firewall deny rule was not present before termination"
+                return 1
+            fi
+            bounded_sudo 5 ip netns pids "$namespace" >"$raw_payload_pids"
+            : >"$payload_pids"
+            while read -r pid; do
+                [ -n "$pid" ] || continue
+                local start_time=""
+                local identity_status=0
+                start_time="$(process_start_time "$pid")" || identity_status=$?
+                if [ "$identity_status" -eq 1 ]; then
+                    continue
+                fi
+                if [ "$identity_status" -ne 0 ]; then
+                    return 1
+                fi
+                printf '%s %s\n' "$pid" "$start_time" >>"$payload_pids"
+            done <"$raw_payload_pids"
+            local boundary_pid
+            # shellcheck disable=SC2016 # The awk field expression is literal.
+            boundary_pid="$(bounded_sudo 2 awk 'NR == 4 && $1 == "payload" { print $2 }' "$state_path")"
+            if [ -z "$boundary_pid" ]; then
+                echo "ERROR: $case_name helper state did not record its PID namespace init"
+                return 1
+            fi
+            helper_pid="$(bounded 2 ps -o ppid= -p "$boundary_pid" | bounded 2 tr -d '[:space:]')"
+            if [ -z "$helper_pid" ]; then
+                echo "ERROR: $case_name could not identify the setuid helper process"
+                return 1
+            fi
+            helper_start_time="$(process_start_time "$helper_pid")"
+            ;;
+    esac
     if [ "$(wc -l <"$payload_pids")" -lt 6 ]; then
         echo "ERROR: $case_name did not create the expected payload descendant tree"
         cat "$payload_pids"
@@ -1516,19 +1700,6 @@ run_helper_lifecycle_case() (
         cat "$output"
         return 1
     fi
-    local boundary_pid
-    # shellcheck disable=SC2016 # The awk field expression is literal.
-    boundary_pid="$(bounded_sudo 2 awk 'NR == 4 && $1 == "payload" { print $2 }' "$state_path")"
-    if [ -z "$boundary_pid" ]; then
-        echo "ERROR: $case_name helper state did not record its PID namespace init"
-        return 1
-    fi
-    helper_pid="$(bounded 2 ps -o ppid= -p "$boundary_pid" | bounded 2 tr -d '[:space:]')"
-    if [ -z "$helper_pid" ]; then
-        echo "ERROR: $case_name could not identify the setuid helper process"
-        return 1
-    fi
-    helper_start_time="$(process_start_time "$helper_pid")"
 
     case "$failure_mode" in
         owner-death)
@@ -1541,11 +1712,28 @@ run_helper_lifecycle_case() (
             ;;
         *) echo "ERROR: unknown lifecycle failure mode: $failure_mode"; return 1 ;;
     esac
-    wait_for_process_exit_bounded "$owner_pid" "$case_name owner"
-    owner_pid=""
-    assert_helper_lifecycle_cleanup "$sandbox_id" "$veth_name" "$payload_pids"
-    helper_pid=""
-    echo "PASS: $case_name removed payloads, helper state, namespace, firewall, and veth"
+    if [ "$launcher" = daemon ] && [ "$failure_mode" = helper-sigkill ]; then
+        # axisd outlives the helper, and reaping the sandbox removes its namespace.
+        assert_helper_lifecycle_cleanup "$sandbox_id" "$veth_name" "$payload_pids"
+        helper_pid=""
+        terminate_background_process "$owner_pid" "$case_name axisd"
+        owner_pid=""
+    else
+        wait_for_process_exit_bounded "$owner_pid" "$case_name owner"
+        owner_pid=""
+        if [ "$launcher" = daemon ]; then
+            assert_helper_lifecycle_cleanup "$sandbox_id" "$veth_name" "$payload_pids"
+        else
+            assert_loopback_lifecycle_cleanup "$payload_pids" "$helper_pid" "$helper_start_time" \
+                "$before_states" "$current_states"
+        fi
+        helper_pid=""
+    fi
+    if [ "$launcher" = daemon ]; then
+        echo "PASS: $case_name removed payloads, helper state, namespace, firewall, and veth"
+    else
+        echo "PASS: $case_name ended the helper and the payloads of its loopback-only namespace, which left no helper state"
+    fi
 )
 
 cd "$REPO_ROOT"
@@ -1686,6 +1874,12 @@ if [ ! -x "${TARGET_DIR}/release/axis-seccomp-launcher" ]; then
     echo "ERROR: release axis-seccomp-launcher binary missing: ${TARGET_DIR}/release/axis-seccomp-launcher"
     exit 1
 fi
+cargo build --locked --release -p axis-daemon
+AXISD_RELEASE="${TARGET_DIR}/release/axisd"
+if [ ! -x "$AXISD_RELEASE" ]; then
+    echo "ERROR: release axisd binary missing: $AXISD_RELEASE"
+    exit 1
+fi
 
 PYTHON_BIN="$(command -v python3)"
 
@@ -1776,8 +1970,10 @@ PY
 
 echo ""
 echo "=== Helper PID namespace lifecycle proof ==="
-for failure_mode in owner-death helper-sigkill; do
-    run_helper_lifecycle_case axis_native "$failure_mode"
+for launcher in run daemon; do
+    for failure_mode in owner-death helper-sigkill; do
+        run_helper_lifecycle_case "$launcher" "$failure_mode"
+    done
 done
 
 echo ""
@@ -1856,6 +2052,9 @@ if ! rm -f "$HOST_PEER_MARKER"; then
     echo "ERROR: failed to initialize host peer completion marker: $HOST_PEER_MARKER"
     exit 1
 fi
+# shellcheck disable=SC2016 # The awk field expression is literal.
+HOST_GLOBAL_ADDR="$(bounded 5 ip -4 -o addr show scope global |
+    bounded 2 awk '{ split($4, address, "/"); print address[1]; exit }')"
 
 read -r -d '' PROXY_PROBE <<PY || true
 import os
@@ -1909,6 +2108,17 @@ else:
     print("direct non-proxy connection unexpectedly succeeded")
     sys.exit(4)
 
+host_addr = "${HOST_GLOBAL_ADDR}"
+if host_addr:
+    try:
+        direct = socket.create_connection((host_addr, ${DIRECT_PORT}), timeout=1)
+    except OSError:
+        pass
+    else:
+        direct.close()
+        print(f"direct connection to host address {host_addr} unexpectedly succeeded")
+        sys.exit(7)
+
 print("proxy allowed/denied/direct-bypass checks passed", flush=True)
 host_peer_marker = pathlib.Path("${HOST_PEER_MARKER}")
 deadline = time.monotonic() + 25
@@ -1939,6 +2149,28 @@ if [ -z "$proxy_address" ]; then
     cat "$PROXY_OUTPUT"
     exit 1
 fi
+case "$proxy_address" in
+127.*)
+# The proxy listens on loopback inside the sandbox network namespace, where no
+# host process can reach it.
+bounded 10 "$PYTHON_BIN" - "$proxy_address" "$HOST_PEER_MARKER" <<'PY'
+import pathlib
+import socket
+import sys
+
+host, port = sys.argv[1].rsplit(":", 1)
+try:
+    connection = socket.create_connection((host, int(port)), timeout=1)
+except ConnectionRefusedError:
+    pathlib.Path(sys.argv[2]).touch()
+    print("host cannot reach the sandbox's loopback strict proxy")
+else:
+    connection.close()
+    print(f"host reached the sandbox's loopback strict proxy at {sys.argv[1]}")
+    sys.exit(1)
+PY
+;;
+*)
 bounded 20 "$PYTHON_BIN" - "$proxy_address" "$SERVER_PORT" "$HOST_PEER_MARKER" <<'PY'
 import pathlib
 import socket
@@ -1986,6 +2218,8 @@ if b"unauthenticated sandbox peer" not in response:
 completion_marker.touch()
 print("host-side strict proxy peer rejected")
 PY
+;;
+esac
 
 set +e
 wait "$PROXY_PROOF_PID"
@@ -2133,12 +2367,6 @@ echo "PASS: helper Unix socket checks (peer uid ${peer_uid})"
 echo ""
 echo "=== Kmsg bypass audit proof ==="
 
-cargo build --locked --release -p axis-daemon
-AXISD_RELEASE="${TARGET_DIR}/release/axisd"
-if [ ! -x "$AXISD_RELEASE" ]; then
-    echo "ERROR: release axisd binary missing: $AXISD_RELEASE"
-    exit 1
-fi
 AXISD_AUDIT_BINARY="$AXISD_RELEASE"
 provision_kmsg_audit_source \
     "$AXISD_RELEASE" "${TARGET_DIR}/release/axis-seccomp-launcher"
@@ -2180,6 +2408,43 @@ AUDIT_SERVER_PORT="$(cat "$SERVER_PORT_FILE")"
 AUDIT_DIRECT_PORT="$(cat "$DIRECT_PORT_FILE")"
 AUDIT_POLICY="${TMP_ROOT}/audit-proxy-policy.yaml"
 write_proxy_policy "$AUDIT_POLICY" "helper-proxy-audit-e2e" "$AUDIT_SERVER_PORT"
+
+# `axis run` starts strict proxy sandboxes in a namespace that has only
+# loopback. A connection that skips the proxy must be refused at once and
+# leave the kernel log record a named namespace leaves.
+LOOPBACK_BYPASS_ADDR="${HOST_GLOBAL_ADDR:-192.0.2.1}"
+read -r -d '' LOOPBACK_BYPASS_PROBE <<PY || true
+import socket
+import sys
+
+try:
+    socket.create_connection(("${LOOPBACK_BYPASS_ADDR}", ${AUDIT_DIRECT_PORT}), timeout=3)
+except ConnectionRefusedError:
+    print("direct bypass refused")
+    sys.exit(0)
+except OSError as error:
+    print(f"direct bypass was not refused: {error!r}")
+    sys.exit(5)
+print("direct bypass unexpectedly succeeded")
+sys.exit(4)
+PY
+set +e
+loopback_bypass_output="$(bounded 30 env AXIS_SOCKET="/tmp/axis-loopback-audit-$$.sock" \
+    "$AXIS_RELEASE" --socket "/tmp/axis-loopback-audit-$$.sock" \
+    run --policy "$AUDIT_POLICY" -- "$PYTHON_BIN" -c "$LOOPBACK_BYPASS_PROBE" 2>&1)"
+loopback_bypass_status=$?
+set -e
+if [ "$loopback_bypass_status" -ne 0 ]; then
+    echo "$loopback_bypass_output"
+    echo "ERROR: loopback launch bypass probe failed with status ${loopback_bypass_status}"
+    exit 1
+fi
+loopback_bypass_record="AXIS-BYPASS:[0-9a-f]{16} IN= OUT=lo SRC=127\\.0\\.0\\.1 DST=${LOOPBACK_BYPASS_ADDR//./\\.} .* DPT=${AUDIT_DIRECT_PORT} "
+if ! bounded_sudo 5 dmesg | grep -Eq "$loopback_bypass_record"; then
+    echo "ERROR: loopback launch left no bypass record in the kernel log"
+    exit 1
+fi
+echo "PASS: loopback launch bypass attempt refused and recorded"
 
 AXIS_LOG_LEVEL="axis=info,axis::audit=info" \
 AXIS_LOG_DIR="$AUDIT_LOG_DIR" \

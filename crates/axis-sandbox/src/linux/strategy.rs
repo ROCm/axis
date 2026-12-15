@@ -64,6 +64,12 @@ pub(crate) enum NetworkStrategy {
 pub(crate) enum ProxyNetworkSetup {
     IpNetnsWithCapNetAdmin,
     AxisNetnsHelperLaunch,
+    /// `axis-netns-helper` starts the sandbox in a new network namespace that
+    /// has only loopback, where the helper listens on the proxy port and hands
+    /// the listener to the caller, whose proxy serves it from the host network
+    /// namespace. Its firewall logs and refuses connections that skip the
+    /// proxy, as a named namespace's does. Builds no veth and leaves no state.
+    AxisNetnsHelperLoopback,
     /// MXC confines the sandbox to its own private network, whose only egress
     /// is the AXIS proxy on host loopback. Needs no host privileges.
     MxcPrivateNetwork,
@@ -72,6 +78,8 @@ pub(crate) enum ProxyNetworkSetup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirewallTool {
     Iptables,
+    /// nf_tables rules installed over netlink, with no system tool.
+    Nftables,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,27 +188,111 @@ pub(crate) enum CgroupV2Support {
     Writable,
 }
 
+/// The capability fields a plan can consult beyond the filesystem and seccomp
+/// ones, so a probe can skip checks that cannot change the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapabilityNeeds {
+    /// Strict proxy setup: `ip`, the firewall tools, CAP_NET_ADMIN, user
+    /// namespaces and `axis-netns-helper`, whose check runs the helper.
+    pub proxy_network: bool,
+    /// Writable cgroup v2 delegation, searched only for resource limits.
+    pub cgroups: bool,
+    /// Whether `netns_helper` must run the helper's `check`. Without it a
+    /// root-owned helper executable is enough: a loopback launch uses an action
+    /// that helpers predating the checked features reject before they start
+    /// anything.
+    pub helper_check: bool,
+}
+
+impl CapabilityNeeds {
+    pub(crate) const ALL: Self = Self {
+        proxy_network: true,
+        cgroups: true,
+        helper_check: true,
+    };
+
+    pub(crate) fn for_policy(policy: &Policy) -> Self {
+        Self {
+            proxy_network: matches!(policy.network.mode, NetworkMode::Proxy),
+            cgroups: resource_limits_requested(&policy.process),
+            helper_check: true,
+        }
+    }
+}
+
 pub(crate) trait CapabilityProbe {
     fn snapshot(&self) -> CapabilitySnapshot;
+
+    /// A snapshot in which fields outside `needs` may keep their defaults.
+    fn snapshot_for(&self, needs: CapabilityNeeds) -> CapabilitySnapshot {
+        let _ = needs;
+        self.snapshot()
+    }
 }
 
 pub(crate) struct DefaultCapabilityProbe;
 
 impl CapabilityProbe for DefaultCapabilityProbe {
     fn snapshot(&self) -> CapabilitySnapshot {
+        self.snapshot_for(CapabilityNeeds::ALL)
+    }
+
+    fn snapshot_for(&self, needs: CapabilityNeeds) -> CapabilitySnapshot {
+        let proxy = needs.proxy_network;
+        let landlock_abi = super::landlock::detect_abi_version()
+            .ok()
+            .and_then(|abi| u32::try_from(abi).ok());
+        let cap_net_admin = proxy && detect_netns_setup_caps();
+        let netns_helper = proxy
+            && if needs.helper_check {
+                super::netns::helper_available()
+            } else {
+                super::netns::helper_installed()
+            };
+        let consulted = ConsultedChecks::after(landlock_abi, proxy, cap_net_admin, netns_helper);
         CapabilitySnapshot {
-            landlock_abi: super::landlock::detect_abi_version()
-                .ok()
-                .and_then(|abi| u32::try_from(abi).ok()),
+            landlock_abi,
             seccomp: detect_seccomp(),
-            cgroup_v2: detect_cgroup_v2(),
-            ip: super::netns::fixed_system_tool_available("ip"),
-            iptables: super::netns::fixed_system_tool_available("iptables-restore"),
-            nft: super::netns::fixed_system_tool_available("nft"),
-            cap_net_admin: detect_netns_setup_caps(),
-            netns_helper: super::netns::helper_available(),
-            unprivileged_userns: detect_unprivileged_userns(),
-            bubblewrap: super::bwrap::available(),
+            cgroup_v2: if needs.cgroups {
+                detect_cgroup_v2()
+            } else {
+                CgroupV2Support::Unavailable
+            },
+            ip: consulted.network_tools && super::netns::fixed_system_tool_available("ip"),
+            iptables: consulted.network_tools
+                && super::netns::fixed_system_tool_available("iptables-restore"),
+            nft: consulted.network_tools && super::netns::fixed_system_tool_available("nft"),
+            cap_net_admin,
+            netns_helper,
+            unprivileged_userns: consulted.unprivileged_userns && detect_unprivileged_userns(),
+            bubblewrap: consulted.bubblewrap && super::bwrap::available(),
+        }
+    }
+}
+
+/// The checks whose results can still change a plan once Landlock, CAP_NET_ADMIN
+/// and the helper are known. The plan reads the network tools only alongside
+/// CAP_NET_ADMIN or when no helper is installed, and bubblewrap only when
+/// Landlock cannot enforce the filesystem contract or proxy mode has no helper.
+#[derive(Debug, Clone, Copy)]
+struct ConsultedChecks {
+    network_tools: bool,
+    unprivileged_userns: bool,
+    bubblewrap: bool,
+}
+
+impl ConsultedChecks {
+    fn after(
+        landlock_abi: Option<u32>,
+        proxy: bool,
+        cap_net_admin: bool,
+        netns_helper: bool,
+    ) -> Self {
+        let landlock_enforces = landlock_abi.is_some_and(|abi| abi >= MIN_LANDLOCK_CONTRACT_ABI);
+        Self {
+            network_tools: proxy && (cap_net_admin || !netns_helper),
+            unprivileged_userns: proxy && !netns_helper,
+            bubblewrap: !landlock_enforces || (proxy && !netns_helper),
         }
     }
 }
@@ -209,12 +301,13 @@ pub(crate) fn build_isolation_plan(
     config: &SandboxConfig,
 ) -> Result<LinuxIsolationPlan, StrategyError> {
     let probe = DefaultCapabilityProbe;
-    plan_with_probe(
+    plan_with_probe_and_listener(
         &config.policy,
         config.id,
         &config.workspace_dir,
         config.proxy_port,
         config.proxy_addr,
+        config.proxy_listener_in_sandbox,
         &probe,
     )
 }
@@ -230,7 +323,11 @@ pub(crate) fn plan_resource_strategy(
     policy: &ProcessPolicy,
     probe: &dyn CapabilityProbe,
 ) -> Result<(ResourceStrategy, Vec<PlanFallback>), StrategyError> {
-    let caps = probe.snapshot();
+    let caps = probe.snapshot_for(CapabilityNeeds {
+        proxy_network: false,
+        cgroups: resource_limits_requested(policy),
+        helper_check: false,
+    });
     let mut fallbacks = Vec::new();
     let resources = plan_resources(policy, &caps, &mut fallbacks)?;
     Ok((resources, fallbacks))
@@ -253,17 +350,45 @@ pub(crate) fn plan_strict_proxy_strategy(
     proxy_addr: Option<SocketAddr>,
     probe: &dyn CapabilityProbe,
 ) -> Result<(NetworkStrategy, ProxyStrategy), StrategyError> {
-    let caps = probe.snapshot();
+    let caps = probe.snapshot_for(CapabilityNeeds {
+        proxy_network: true,
+        cgroups: false,
+        helper_check: true,
+    });
     let proxy_addr = validate_proxy_bind(sandbox_id, proxy_port, proxy_addr)?;
-    plan_strict_proxy_network(policy, sandbox_id, proxy_addr, &caps)
+    plan_strict_proxy_network(policy, sandbox_id, proxy_addr, &caps, false)
 }
 
+#[cfg(test)]
 pub(crate) fn plan_with_probe(
     policy: &Policy,
     sandbox_id: SandboxId,
     workspace_dir: &Path,
     proxy_port: u16,
     proxy_addr: Option<SocketAddr>,
+    probe: &dyn CapabilityProbe,
+) -> Result<LinuxIsolationPlan, StrategyError> {
+    plan_with_probe_and_listener(
+        policy,
+        sandbox_id,
+        workspace_dir,
+        proxy_port,
+        proxy_addr,
+        false,
+        probe,
+    )
+}
+
+/// With `proxy_listener_in_sandbox`, the caller serves a proxy listener that
+/// the launch creates inside the sandbox network namespace (see
+/// `SandboxConfig::proxy_listener_in_sandbox`).
+pub(crate) fn plan_with_probe_and_listener(
+    policy: &Policy,
+    sandbox_id: SandboxId,
+    workspace_dir: &Path,
+    proxy_port: u16,
+    proxy_addr: Option<SocketAddr>,
+    proxy_listener_in_sandbox: bool,
     probe: &dyn CapabilityProbe,
 ) -> Result<LinuxIsolationPlan, StrategyError> {
     if !workspace_dir.exists() {
@@ -273,13 +398,23 @@ pub(crate) fn plan_with_probe(
         ));
     }
 
-    let caps = probe.snapshot();
+    let caps = probe.snapshot_for(CapabilityNeeds {
+        helper_check: !proxy_listener_in_sandbox,
+        ..CapabilityNeeds::for_policy(policy)
+    });
     let mut fallbacks = Vec::new();
 
     let identity = plan_identity(&policy.process)?;
     let filesystem = plan_filesystem(policy, &caps)?;
     let seccomp = plan_seccomp(&caps)?;
-    let (network, proxy) = plan_network(policy, sandbox_id, proxy_port, proxy_addr, &caps)?;
+    let (network, proxy) = plan_network(
+        policy,
+        sandbox_id,
+        proxy_port,
+        proxy_addr,
+        proxy_listener_in_sandbox,
+        &caps,
+    )?;
     let resources = plan_resources(&policy.process, &caps, &mut fallbacks)?;
 
     Ok(LinuxIsolationPlan {
@@ -356,6 +491,7 @@ fn plan_network(
     sandbox_id: SandboxId,
     proxy_port: u16,
     proxy_addr: Option<SocketAddr>,
+    proxy_listener_in_sandbox: bool,
     caps: &CapabilitySnapshot,
 ) -> Result<(NetworkStrategy, ProxyStrategy), StrategyError> {
     match policy.network.mode {
@@ -381,7 +517,13 @@ fn plan_network(
                 ));
             }
 
-            plan_strict_proxy_network(policy, sandbox_id, proxy_addr, caps)
+            plan_strict_proxy_network(
+                policy,
+                sandbox_id,
+                proxy_addr,
+                caps,
+                proxy_listener_in_sandbox,
+            )
         }
     }
 }
@@ -391,6 +533,7 @@ fn plan_strict_proxy_network(
     sandbox_id: SandboxId,
     proxy_addr: SocketAddr,
     caps: &CapabilitySnapshot,
+    proxy_listener_in_sandbox: bool,
 ) -> Result<(NetworkStrategy, ProxyStrategy), StrategyError> {
     let firewall = selected_firewall(caps);
     if caps.cap_net_admin && caps.ip && firewall.is_some() {
@@ -421,6 +564,9 @@ fn plan_strict_proxy_network(
                 "network",
                 "axis-netns-helper proxy setup with {tmpdir} filesystem policy is not implemented yet",
             ));
+        }
+        if proxy_listener_in_sandbox {
+            return Ok(loopback_proxy_plan(proxy_addr.port()));
         }
         return Ok(proxy_plan(
             sandbox_id,
@@ -529,6 +675,26 @@ fn proxy_plan(
     )
 }
 
+/// The sandbox reaches the proxy on its own loopback, at the port the caller
+/// reserved on the host.
+fn loopback_proxy_plan(proxy_port: u16) -> (NetworkStrategy, ProxyStrategy) {
+    let loopback = Ipv4Addr::LOCALHOST;
+    (
+        NetworkStrategy::Proxy {
+            setup: ProxyNetworkSetup::AxisNetnsHelperLoopback,
+            firewall: Some(FirewallTool::Nftables),
+            host_addr: loopback,
+            sandbox_addr: loopback,
+            proxy_port,
+        },
+        ProxyStrategy::Required {
+            bind_addr: loopback,
+            sandbox_addr: loopback,
+            port: proxy_port,
+        },
+    )
+}
+
 fn plan_resources(
     policy: &ProcessPolicy,
     caps: &CapabilitySnapshot,
@@ -538,7 +704,7 @@ fn plan_resources(
     let process_requested = policy.effective_max_processes() > 0;
     let cpu_requested = policy.cpu_rate_percent > 0;
 
-    if !memory_requested && !process_requested && !cpu_requested {
+    if !resource_limits_requested(policy) {
         return Ok(ResourceStrategy::RlimitFallback {
             memory_limit: false,
             process_limit: ProcessLimitFallback::NotRequested,
@@ -589,6 +755,10 @@ fn plan_resources(
         },
         cpu_limit: CpuLimitFallback::NotRequested,
     })
+}
+
+fn resource_limits_requested(policy: &ProcessPolicy) -> bool {
+    policy.max_memory_mb > 0 || policy.effective_max_processes() > 0 || policy.cpu_rate_percent > 0
 }
 
 fn plan_identity(policy: &ProcessPolicy) -> Result<IdentityStrategy, StrategyError> {
@@ -652,12 +822,49 @@ fn detect_netns_setup_caps() -> bool {
 /// How the native backend would set up strict proxy for `policy` on this
 /// host, or `None` where it cannot.
 pub(crate) fn native_proxy_setup(policy: &Policy) -> Option<ProxyNetworkSetup> {
-    let caps = DefaultCapabilityProbe.snapshot();
+    let caps = DefaultCapabilityProbe.snapshot_for(CapabilityNeeds {
+        proxy_network: true,
+        cgroups: false,
+        helper_check: true,
+    });
     let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-    match plan_strict_proxy_network(policy, SandboxId::new(), proxy_addr, &caps) {
+    match plan_strict_proxy_network(policy, SandboxId::new(), proxy_addr, &caps, false) {
         Ok((NetworkStrategy::Proxy { setup, .. }, _)) => Some(setup),
         _ => None,
     }
+}
+
+/// Whether sandbox `sandbox_id` with `policy` and a proxy listener inside the
+/// sandbox would start with `ProxyNetworkSetup::AxisNetnsHelperLoopback`, its
+/// filesystem confined by Landlock.
+pub(crate) fn plans_netns_helper_loopback(policy: &Policy, sandbox_id: SandboxId) -> bool {
+    const PROXY_PORT: u16 = 1;
+    let caps = DefaultCapabilityProbe.snapshot_for(CapabilityNeeds {
+        cgroups: false,
+        helper_check: false,
+        ..CapabilityNeeds::for_policy(policy)
+    });
+    let proxy_addr = super::netns::proxy_bind_addr(sandbox_id, PROXY_PORT);
+    matches!(
+        plan_filesystem(policy, &caps),
+        Ok(FilesystemStrategy::Landlock { .. })
+    ) && matches!(
+        plan_network(
+            policy,
+            sandbox_id,
+            PROXY_PORT,
+            Some(proxy_addr),
+            true,
+            &caps
+        ),
+        Ok((
+            NetworkStrategy::Proxy {
+                setup: ProxyNetworkSetup::AxisNetnsHelperLoopback,
+                ..
+            },
+            _
+        ))
+    )
 }
 
 fn detect_unprivileged_userns() -> bool {
@@ -698,6 +905,43 @@ mod tests {
     impl CapabilityProbe for PanicProbe {
         fn snapshot(&self) -> CapabilitySnapshot {
             panic!("probe should not run")
+        }
+    }
+
+    /// Leaves the fields outside `needs`, and those `ConsultedChecks` rules
+    /// out, at their defaults, as `DefaultCapabilityProbe` does when it skips
+    /// their checks.
+    struct MaskingProbe {
+        snapshot: CapabilitySnapshot,
+    }
+
+    impl CapabilityProbe for MaskingProbe {
+        fn snapshot(&self) -> CapabilitySnapshot {
+            self.snapshot.clone()
+        }
+
+        fn snapshot_for(&self, needs: CapabilityNeeds) -> CapabilitySnapshot {
+            let full = &self.snapshot;
+            let proxy = needs.proxy_network;
+            let cap_net_admin = proxy && full.cap_net_admin;
+            let netns_helper = proxy && full.netns_helper;
+            let consulted =
+                ConsultedChecks::after(full.landlock_abi, proxy, cap_net_admin, netns_helper);
+            CapabilitySnapshot {
+                cgroup_v2: if needs.cgroups {
+                    full.cgroup_v2
+                } else {
+                    CgroupV2Support::Unavailable
+                },
+                ip: consulted.network_tools && full.ip,
+                iptables: consulted.network_tools && full.iptables,
+                nft: consulted.network_tools && full.nft,
+                cap_net_admin,
+                netns_helper,
+                unprivileged_userns: consulted.unprivileged_userns && full.unprivileged_userns,
+                bubblewrap: consulted.bubblewrap && full.bubblewrap,
+                ..full.clone()
+            }
         }
     }
 
@@ -758,6 +1002,80 @@ mod tests {
             None
         } else {
             Some(netns::proxy_bind_addr(sandbox_id, port))
+        }
+    }
+
+    #[test]
+    fn skipped_capability_checks_never_change_the_plan() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox_id = test_sandbox_id();
+        let mut policies = Vec::new();
+        for mode in [NetworkMode::Block, NetworkMode::Allow, NetworkMode::Proxy] {
+            for (memory, processes, cpu) in [(0, 0, 0), (64, 0, 0), (0, 8, 0), (0, 0, 50)] {
+                for run_as_user in [None, Some("sandbox".to_string())] {
+                    let mut policy = policy(mode.clone());
+                    policy.process.max_memory_mb = memory;
+                    policy.process.max_processes = processes;
+                    policy.process.cpu_rate_percent = cpu;
+                    policy.process.run_as_user = run_as_user;
+                    policies.push(policy);
+                }
+            }
+        }
+        let cgroups = [
+            CgroupV2Support::Unavailable,
+            CgroupV2Support::AvailableReadOnly,
+            CgroupV2Support::Writable,
+        ];
+        for bits in 0u32..(1 << 8) {
+            let bit = |n: u32| bits & (1 << n) != 0;
+            for landlock_abi in [None, Some(2), Some(7)] {
+                for cgroup_v2 in cgroups {
+                    let caps = CapabilitySnapshot {
+                        landlock_abi,
+                        seccomp: bit(0),
+                        cgroup_v2,
+                        ip: bit(1),
+                        iptables: bit(2),
+                        nft: bit(3),
+                        cap_net_admin: bit(4),
+                        netns_helper: bit(5),
+                        unprivileged_userns: bit(6),
+                        bubblewrap: bit(7),
+                    };
+                    let full = FakeProbe {
+                        snapshot: caps.clone(),
+                    };
+                    let masked = MaskingProbe {
+                        snapshot: caps.clone(),
+                    };
+                    for policy in &policies {
+                        assert_eq!(
+                            plan_resource_strategy(&policy.process, &masked),
+                            plan_resource_strategy(&policy.process, &full),
+                            "{caps:?} {policy:?}"
+                        );
+                        for (port, listener) in [(0, false), (3128, false), (3128, true)] {
+                            let bind = proxy_bind(sandbox_id, port);
+                            let path = workspace.path();
+                            assert_eq!(
+                                plan_with_probe_and_listener(
+                                    policy, sandbox_id, path, port, bind, listener, &masked
+                                ),
+                                plan_with_probe_and_listener(
+                                    policy, sandbox_id, path, port, bind, listener, &full
+                                ),
+                                "{caps:?} {policy:?} listener={listener}"
+                            );
+                            assert_eq!(
+                                plan_strict_proxy_strategy(policy, sandbox_id, port, bind, &masked),
+                                plan_strict_proxy_strategy(policy, sandbox_id, port, bind, &full),
+                                "{caps:?} {policy:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -897,6 +1215,119 @@ mod tests {
                 proxy_port: 3128,
             }
         );
+    }
+
+    #[test]
+    fn helper_proxy_serves_the_sandbox_listener_on_loopback_when_requested() {
+        let mut caps = full_caps();
+        caps.cap_net_admin = false;
+        caps.ip = false;
+        caps.iptables = false;
+        caps.netns_helper = true;
+        let sandbox_id = test_sandbox_id();
+
+        let plan = plan_with_probe_and_listener(
+            &policy(NetworkMode::Proxy),
+            sandbox_id,
+            tempfile::tempdir().unwrap().path(),
+            3128,
+            proxy_bind(sandbox_id, 3128),
+            true,
+            &FakeProbe { snapshot: caps },
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.network,
+            NetworkStrategy::Proxy {
+                setup: ProxyNetworkSetup::AxisNetnsHelperLoopback,
+                firewall: Some(FirewallTool::Nftables),
+                host_addr: Ipv4Addr::LOCALHOST,
+                sandbox_addr: Ipv4Addr::LOCALHOST,
+                proxy_port: 3128,
+            }
+        );
+        assert_eq!(
+            plan.proxy,
+            ProxyStrategy::Required {
+                bind_addr: Ipv4Addr::LOCALHOST,
+                sandbox_addr: Ipv4Addr::LOCALHOST,
+                port: 3128,
+            }
+        );
+    }
+
+    #[test]
+    fn sandbox_listener_request_leaves_other_proxy_setups_unchanged() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox_id = test_sandbox_id();
+        let mut helper_with_run_as_user = policy(NetworkMode::Proxy);
+        helper_with_run_as_user.process.run_as_user = Some("sandbox-user".into());
+        let mut helper_only = full_caps();
+        helper_only.cap_net_admin = false;
+        helper_only.netns_helper = true;
+        let mut cap_net_admin_and_helper = full_caps();
+        cap_net_admin_and_helper.netns_helper = true;
+        for (policy, caps) in [
+            (policy(NetworkMode::Proxy), full_caps()),
+            (policy(NetworkMode::Proxy), cap_net_admin_and_helper),
+            (helper_with_run_as_user, helper_only),
+            (policy(NetworkMode::Block), full_caps()),
+        ] {
+            let probe = FakeProbe { snapshot: caps };
+            let plan = |listener| {
+                plan_with_probe_and_listener(
+                    &policy,
+                    sandbox_id,
+                    workspace.path(),
+                    3128,
+                    proxy_bind(sandbox_id, 3128),
+                    listener,
+                    &probe,
+                )
+            };
+            assert_eq!(plan(true), plan(false), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn sandbox_listener_request_skips_only_the_helper_check() {
+        struct RecordingProbe(std::cell::Cell<Option<CapabilityNeeds>>);
+
+        impl CapabilityProbe for RecordingProbe {
+            fn snapshot(&self) -> CapabilitySnapshot {
+                full_caps()
+            }
+
+            fn snapshot_for(&self, needs: CapabilityNeeds) -> CapabilitySnapshot {
+                self.0.set(Some(needs));
+                full_caps()
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox_id = test_sandbox_id();
+        let policy = policy(NetworkMode::Proxy);
+        for listener in [false, true] {
+            let probe = RecordingProbe(std::cell::Cell::new(None));
+            plan_with_probe_and_listener(
+                &policy,
+                sandbox_id,
+                workspace.path(),
+                3128,
+                proxy_bind(sandbox_id, 3128),
+                listener,
+                &probe,
+            )
+            .unwrap();
+            assert_eq!(
+                probe.0.get(),
+                Some(CapabilityNeeds {
+                    helper_check: !listener,
+                    ..CapabilityNeeds::for_policy(&policy)
+                })
+            );
+        }
     }
 
     #[test]

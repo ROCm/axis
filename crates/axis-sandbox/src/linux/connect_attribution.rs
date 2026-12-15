@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem::{MaybeUninit, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -115,6 +115,14 @@ impl SeccompListenerPair {
 
     pub(crate) fn close_child_in_parent(&mut self) {
         close_fd(self.child_fd.take());
+    }
+
+    /// Sends `payload` with `fds` attached to the child end.
+    pub(crate) fn send_fds(&self, payload: &[u8], fds: &[i32]) -> io::Result<()> {
+        let parent_fd = self
+            .parent_fd
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "closed listener pair"))?;
+        send_fds(parent_fd, payload, fds).map_err(io::Error::from_raw_os_error)
     }
 
     pub(crate) fn recv_listener_fd(&mut self) -> io::Result<i32> {
@@ -260,6 +268,33 @@ pub(crate) struct ConnectAttributionSupervisor {
 
 impl ConnectAttributionSupervisor {
     pub(crate) fn start(listener_fd: i32, config: ConnectSupervisorConfig) -> io::Result<Self> {
+        let listener = unsafe { OwnedFd::from_raw_fd(listener_fd) };
+        Self::spawn(config, move || Some(listener))
+    }
+
+    /// `start` for the listener that `task` sends over `channel` once it has
+    /// installed its filter. The supervisor thread receives the listener, so
+    /// starting does not wait for `task`; a `task` that sends none is killed.
+    pub(crate) fn start_receiving(
+        mut channel: SeccompListenerPair,
+        config: ConnectSupervisorConfig,
+        task: libc::pid_t,
+    ) -> io::Result<Self> {
+        Self::spawn(config, move || match channel.recv_listener_fd() {
+            Ok(listener_fd) => Some(unsafe { OwnedFd::from_raw_fd(listener_fd) }),
+            Err(_) => {
+                unsafe {
+                    libc::kill(task, libc::SIGKILL);
+                }
+                None
+            }
+        })
+    }
+
+    fn spawn(
+        config: ConnectSupervisorConfig,
+        listener: impl FnOnce() -> Option<OwnedFd> + Send + 'static,
+    ) -> io::Result<Self> {
         let stop_fd = eventfd()?;
         let thread_stop_fd = dup_cloexec(stop_fd)?;
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -274,11 +309,11 @@ impl ConnectAttributionSupervisor {
                 };
                 let ready = identity.is_ok();
                 let _ = ready_tx.send(identity);
-                if ready {
-                    supervisor_loop(listener_fd, thread_stop_fd, config);
-                } else {
-                    close_fd(Some(listener_fd));
-                    close_fd(Some(thread_stop_fd));
+                match ready.then(listener).flatten() {
+                    Some(listener) => {
+                        supervisor_loop(listener.into_raw_fd(), thread_stop_fd, config)
+                    }
+                    None => close_fd(Some(thread_stop_fd)),
                 }
             })
             .map_err(io::Error::other)?;
@@ -1226,6 +1261,123 @@ fn recv_fd(socket_fd: i32) -> io::Result<i32> {
         }
         Ok(std::ptr::read(libc::CMSG_DATA(cmsg) as *const i32))
     }
+}
+
+/// Sends `payload` with `fds` attached, in one message.
+pub(crate) fn send_fds(socket_fd: i32, payload: &[u8], fds: &[i32]) -> Result<(), i32> {
+    let fds_len = size_of_val(fds) as libc::c_uint;
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(fds_len) } as usize];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov as *mut libc::iovec;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = control.len();
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
+            if cmsg.is_null() {
+                return Err(libc::EINVAL);
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_len) as usize;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr(),
+                libc::CMSG_DATA(cmsg) as *mut i32,
+                fds.len(),
+            );
+            msg.msg_controllen = (*cmsg).cmsg_len;
+        }
+    }
+    loop {
+        let ret =
+            unsafe { libc::sendmsg(socket_fd, &msg as *const libc::msghdr, libc::MSG_NOSIGNAL) };
+        if ret >= 0 {
+            return if ret as usize == payload.len() {
+                Ok(())
+            } else {
+                Err(libc::EMSGSIZE)
+            };
+        }
+        match current_errno() {
+            libc::EINTR => continue,
+            errno => return Err(errno),
+        }
+    }
+}
+
+/// Receives one message of at most `max_payload` bytes with at most `max_fds`
+/// fds attached. The fds arrive close-on-exec; a message that does not fit is
+/// an error, and its fds are closed.
+pub(crate) fn recv_fds(
+    socket_fd: i32,
+    max_payload: usize,
+    max_fds: usize,
+) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    let mut payload = vec![0u8; max_payload];
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let fds_space = (max_fds * size_of::<i32>()) as libc::c_uint;
+    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(fds_space) } as usize];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov as *mut libc::iovec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = control.len();
+
+    let received = loop {
+        let ret = unsafe {
+            libc::recvmsg(
+                socket_fd,
+                &mut msg as *mut libc::msghdr,
+                libc::MSG_CMSG_CLOEXEC,
+            )
+        };
+        if ret >= 0 {
+            break ret as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    };
+
+    let mut fds = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg as *const libc::msghdr);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_len = (*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize;
+                let data = libc::CMSG_DATA(cmsg) as *const i32;
+                for index in 0..data_len / size_of::<i32>() {
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(
+                        data.add(index),
+                    )));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg as *const libc::msghdr, cmsg);
+        }
+    }
+    if received == 0 && fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "fd channel closed",
+        ));
+    }
+    if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fd message was larger than expected",
+        ));
+    }
+    payload.truncate(received);
+    Ok((payload, fds))
 }
 
 fn close_fd(fd: Option<i32>) {
