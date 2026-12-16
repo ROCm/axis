@@ -195,7 +195,7 @@ impl CapabilityProbe for DefaultCapabilityProbe {
             seccomp: detect_seccomp(),
             cgroup_v2: detect_cgroup_v2(),
             ip: super::netns::fixed_system_tool_available("ip"),
-            iptables: super::netns::fixed_system_tool_available("iptables"),
+            iptables: super::netns::fixed_system_tool_available("iptables-restore"),
             nft: super::netns::fixed_system_tool_available("nft"),
             cap_net_admin: detect_netns_setup_caps(),
             netns_helper: super::netns::helper_available(),
