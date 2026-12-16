@@ -26,6 +26,7 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JGE: u16 = 0x30;
 const BPF_JSET: u16 = 0x40;
 const BPF_AND: u16 = 0x50;
 const BPF_K: u16 = 0x00;
@@ -707,124 +708,234 @@ impl SeccompFilterSpec {
         }
     }
 
+    /// A binary search over intervals of syscall numbers that share a
+    /// verdict, then a short block for each syscall whose arguments decide.
+    /// When it installs a filter, the kernel runs it once per syscall number
+    /// to find the always-allowed ones, so the instructions from the number
+    /// to its verdict count once per syscall number at every launch.
     fn to_bpf(&self) -> Vec<BpfInsn> {
-        let mut insns = Vec::new();
+        let intervals = self.verdict_intervals();
+        let mut nodes = Vec::new();
+        let root = push_search_nodes(&intervals, &mut nodes);
 
-        insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFFSET));
-        insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0));
-        insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+        let mut insns = vec![
+            bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFFSET),
+            bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+            bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET),
+        ];
 
-        append_socket_domain_denies(&mut insns, &self.socket_domain_policy);
-        if self.deny_unix_datagram_sockets {
-            for syscall_nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
-                append_unix_datagram_deny(&mut insns, syscall_nr);
+        // After the nodes, in pre-order, comes one block per verdict, the
+        // root's first so that a search without nodes falls through to it.
+        let mut verdicts = Vec::new();
+        if let SearchTarget::Verdict(verdict) = root {
+            verdicts.push(verdict);
+        }
+        for (_, verdict) in &intervals {
+            if !verdicts.contains(verdict) {
+                verdicts.push(*verdict);
             }
         }
-        for rule in &self.flag_deny_rules {
-            append_flag_deny(&mut insns, *rule);
-        }
-        for rule in &self.syscall_errno_rules {
-            append_syscall_return(&mut insns, rule.syscall_nr, errno_return_for(rule.errno));
-        }
-        if self.notify_connect {
-            append_syscall_return(&mut insns, SYS_CONNECT, user_notify_return());
+        let first_node = insns.len();
+        let mut verdict_starts = Vec::with_capacity(verdicts.len());
+        let mut verdict_blocks = Vec::new();
+        for verdict in &verdicts {
+            verdict_starts.push(first_node + nodes.len() + verdict_blocks.len());
+            match *verdict {
+                SyscallVerdict::Fixed(ret) => verdict_blocks.push(bpf_stmt(BPF_RET | BPF_K, ret)),
+                SyscallVerdict::Checked(syscall_nr) => {
+                    verdict_blocks.extend(self.argument_check_block(syscall_nr));
+                }
+            }
         }
 
-        insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-
-        let n_allowed = self.allowed_syscalls.len();
-        for (i, nr) in self.allowed_syscalls.iter().enumerate() {
-            let remaining = n_allowed - i - 1;
+        let start_of = |target: SearchTarget| match target {
+            SearchTarget::Node(index) => first_node + index,
+            SearchTarget::Verdict(verdict) => {
+                let index = verdicts
+                    .iter()
+                    .position(|candidate| *candidate == verdict)
+                    .expect("every verdict has a block");
+                verdict_starts[index]
+            }
+        };
+        for (index, node) in nodes.iter().enumerate() {
+            let next = first_node + index + 1;
             insns.push(bpf_jump(
-                BPF_JMP | BPF_JEQ | BPF_K,
-                *nr,
-                checked_skip(remaining + 1),
-                0,
+                BPF_JMP | BPF_JGE | BPF_K,
+                node.bound,
+                checked_skip(start_of(node.at_or_above) - next),
+                checked_skip(start_of(node.below) - next),
             ));
         }
-
-        insns.push(errno_return());
-        insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        insns.extend(verdict_blocks);
         insns
     }
-}
 
-fn append_syscall_return(insns: &mut Vec<BpfInsn>, syscall_nr: u32, ret: BpfInsn) {
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 0, 1));
-    insns.push(ret);
-}
-
-fn append_socket_domain_denies(insns: &mut Vec<BpfInsn>, policy: &SocketDomainPolicy) {
-    match policy {
-        SocketDomainPolicy::AllowAll => {}
-        SocketDomainPolicy::DenyAllExcept(allowed_domains) => {
-            for syscall_nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
-                append_socket_domain_deny_all_except(insns, syscall_nr, allowed_domains);
+    /// The syscall numbers, split where the verdict changes. Each entry holds
+    /// the first number of an interval, which lasts until the next entry.
+    fn verdict_intervals(&self) -> Vec<(u32, SyscallVerdict)> {
+        // Every number above the highest one a rule names has the verdict of
+        // the number just above it.
+        let highest_named = self
+            .allowed_syscalls
+            .iter()
+            .copied()
+            .chain(self.syscall_errno_rules.iter().map(|rule| rule.syscall_nr))
+            .chain(self.flag_deny_rules.iter().map(|rule| rule.syscall_nr))
+            .chain([SYS_SOCKET, SYS_SOCKETPAIR, SYS_CONNECT])
+            .max()
+            .unwrap_or(0);
+        let mut intervals: Vec<(u32, SyscallVerdict)> = Vec::new();
+        for syscall_nr in 0..=highest_named + 1 {
+            let verdict = self.syscall_verdict(syscall_nr);
+            if intervals.last().map(|(_, last)| *last) != Some(verdict) {
+                intervals.push((syscall_nr, verdict));
             }
         }
-    };
-}
-
-fn append_socket_domain_deny_all_except(
-    insns: &mut Vec<BpfInsn>,
-    syscall_nr: u32,
-    allowed_domains: &[u32],
-) {
-    if allowed_domains.is_empty() {
-        insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-        insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 0, 1));
-        insns.push(errno_return());
-        return;
+        intervals
     }
 
-    let body_len = 1 + allowed_domains.len() + 1;
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-    insns.push(bpf_jump(
-        BPF_JMP | BPF_JEQ | BPF_K,
-        syscall_nr,
-        0,
-        checked_skip(body_len),
-    ));
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(0)));
-    for (i, domain) in allowed_domains.iter().enumerate() {
-        let remaining_allowed_checks = allowed_domains.len() - i - 1;
-        insns.push(bpf_jump(
-            BPF_JMP | BPF_JEQ | BPF_K,
-            *domain,
-            checked_skip(remaining_allowed_checks + 1),
-            0,
-        ));
+    fn syscall_verdict(&self, syscall_nr: u32) -> SyscallVerdict {
+        match self.return_without_socket_rules(syscall_nr) {
+            Some(ret) if !self.has_socket_rules(syscall_nr) => SyscallVerdict::Fixed(ret),
+            _ => SyscallVerdict::Checked(syscall_nr),
+        }
     }
-    insns.push(errno_return());
+
+    fn has_socket_rules(&self, syscall_nr: u32) -> bool {
+        matches!(syscall_nr, SYS_SOCKET | SYS_SOCKETPAIR)
+            && (self.deny_unix_datagram_sockets
+                || matches!(
+                    self.socket_domain_policy,
+                    SocketDomainPolicy::DenyAllExcept(_)
+                ))
+    }
+
+    /// The return once any socket rule has passed, unless a flag rule makes
+    /// it depend on the arguments.
+    fn return_without_socket_rules(&self, syscall_nr: u32) -> Option<u32> {
+        if self.notify_connect && syscall_nr == SYS_CONNECT {
+            return Some(SECCOMP_RET_USER_NOTIF);
+        }
+        if let Some(rule) = self
+            .syscall_errno_rules
+            .iter()
+            .find(|rule| rule.syscall_nr == syscall_nr)
+        {
+            return Some(errno_action(rule.errno));
+        }
+        if self
+            .flag_deny_rules
+            .iter()
+            .any(|rule| rule.syscall_nr == syscall_nr)
+        {
+            return None;
+        }
+        Some(self.allowlist_action(syscall_nr))
+    }
+
+    fn allowlist_action(&self, syscall_nr: u32) -> u32 {
+        if self.allowed_syscalls.binary_search(&syscall_nr).is_ok() {
+            SECCOMP_RET_ALLOW
+        } else {
+            errno_action(libc::EPERM)
+        }
+    }
+
+    /// The checks `decision_for` makes for `syscall_nr`, in its order, with
+    /// the syscall number already known.
+    fn argument_check_block(&self, syscall_nr: u32) -> Vec<BpfInsn> {
+        let mut block = Vec::new();
+        if matches!(syscall_nr, SYS_SOCKET | SYS_SOCKETPAIR) {
+            if let SocketDomainPolicy::DenyAllExcept(allowed_domains) = &self.socket_domain_policy {
+                block.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(0)));
+                for (i, domain) in allowed_domains.iter().enumerate() {
+                    let remaining_allowed_checks = allowed_domains.len() - i - 1;
+                    block.push(bpf_jump(
+                        BPF_JMP | BPF_JEQ | BPF_K,
+                        *domain,
+                        checked_skip(remaining_allowed_checks + 1),
+                        0,
+                    ));
+                }
+                block.push(errno_return());
+            }
+            if self.deny_unix_datagram_sockets {
+                block.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(0)));
+                block.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 4));
+                block.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(1)));
+                block.push(bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK));
+                block.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SOCK_DGRAM, 0, 1));
+                block.push(errno_return_for(libc::EACCES));
+            }
+        }
+        if let Some(ret) = self.return_without_socket_rules(syscall_nr) {
+            block.push(bpf_stmt(BPF_RET | BPF_K, ret));
+            return block;
+        }
+        for rule in self
+            .flag_deny_rules
+            .iter()
+            .filter(|rule| rule.syscall_nr == syscall_nr)
+        {
+            block.push(bpf_stmt(
+                BPF_LD | BPF_W | BPF_ABS,
+                arg_low_offset(rule.arg_index),
+            ));
+            block.push(bpf_jump(BPF_JMP | BPF_JSET | BPF_K, rule.mask, 0, 1));
+            block.push(errno_return());
+        }
+        block.push(bpf_stmt(BPF_RET | BPF_K, self.allowlist_action(syscall_nr)));
+        block
+    }
 }
 
-fn append_unix_datagram_deny(insns: &mut Vec<BpfInsn>, syscall_nr: u32) {
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 0, 6));
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(0)));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 4));
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, arg_low_offset(1)));
-    insns.push(bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SOCK_DGRAM, 0, 1));
-    insns.push(errno_return_for(libc::EACCES));
+/// What the filter returns for a syscall number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyscallVerdict {
+    /// This return, whatever the arguments.
+    Fixed(u32),
+    /// The arguments decide, in the argument check block of this syscall.
+    Checked(u32),
 }
 
-fn append_flag_deny(insns: &mut Vec<BpfInsn>, rule: FlagDenyRule) {
-    let body_len = 3;
-    insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
-    insns.push(bpf_jump(
-        BPF_JMP | BPF_JEQ | BPF_K,
-        rule.syscall_nr,
-        0,
-        checked_skip(body_len),
-    ));
-    insns.push(bpf_stmt(
-        BPF_LD | BPF_W | BPF_ABS,
-        arg_low_offset(rule.arg_index),
-    ));
-    insns.push(bpf_jump(BPF_JMP | BPF_JSET | BPF_K, rule.mask, 0, 1));
-    insns.push(errno_return());
+#[derive(Debug, Clone, Copy)]
+enum SearchTarget {
+    Node(usize),
+    Verdict(SyscallVerdict),
+}
+
+/// A `JGE` over the syscall number.
+#[derive(Debug, Clone, Copy)]
+struct SearchNode {
+    bound: u32,
+    at_or_above: SearchTarget,
+    below: SearchTarget,
+}
+
+/// Appends the search over `intervals` to `nodes` in pre-order, so a node's
+/// `below` child, when a node, directly follows it.
+fn push_search_nodes(
+    intervals: &[(u32, SyscallVerdict)],
+    nodes: &mut Vec<SearchNode>,
+) -> SearchTarget {
+    if let [(_, verdict)] = intervals {
+        return SearchTarget::Verdict(*verdict);
+    }
+    let split = intervals.len() / 2;
+    let index = nodes.len();
+    let bound = intervals[split].0;
+    nodes.push(SearchNode {
+        bound,
+        at_or_above: SearchTarget::Node(index),
+        below: SearchTarget::Node(index),
+    });
+    let below = push_search_nodes(&intervals[..split], nodes);
+    let at_or_above = push_search_nodes(&intervals[split..], nodes);
+    nodes[index].below = below;
+    nodes[index].at_or_above = at_or_above;
+    SearchTarget::Node(index)
 }
 
 fn errno_return() -> BpfInsn {
@@ -832,11 +943,11 @@ fn errno_return() -> BpfInsn {
 }
 
 fn errno_return_for(errno: i32) -> BpfInsn {
-    bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (errno as u32 & 0xFFFF))
+    bpf_stmt(BPF_RET | BPF_K, errno_action(errno))
 }
 
-fn user_notify_return() -> BpfInsn {
-    bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)
+fn errno_action(errno: i32) -> u32 {
+    SECCOMP_RET_ERRNO | (errno as u32 & 0xFFFF)
 }
 
 fn checked_skip(len: usize) -> u8 {
@@ -2157,6 +2268,164 @@ mod tests {
         );
     }
 
+    /// Filters for every option, and for policies that block syscalls that
+    /// rules name.
+    fn filter_spec_variants() -> Vec<SeccompFilterSpec> {
+        let blocked = |names: &[&str]| ProcessPolicy {
+            blocked_syscalls: names.iter().map(|name| (*name).to_string()).collect(),
+            ..Default::default()
+        };
+        let all_allowances = SeccompOptions::default()
+            .allow_process_group_syscalls()
+            .allow_thread_signal_syscalls()
+            .allow_gpu_runtime_syscalls()
+            .allow_file_watch_syscalls();
+        let socket_domains = |allowed_domains: Vec<u32>| SeccompOptions {
+            socket_domain_policy: SocketDomainPolicy::DenyAllExcept(allowed_domains),
+            ..SeccompOptions::default()
+        };
+        let cases = [
+            (ProcessPolicy::default(), SeccompOptions::default()),
+            (ProcessPolicy::default(), all_allowances.clone()),
+            (
+                ProcessPolicy::default(),
+                SeccompOptions::default()
+                    .notify_connect()
+                    .deny_unix_datagram_sockets(),
+            ),
+            (
+                ProcessPolicy::default(),
+                SeccompOptions::deny_network_socket_domains(),
+            ),
+            (
+                ProcessPolicy::default(),
+                SeccompOptions::deny_network_socket_domains()
+                    .notify_connect()
+                    .deny_unix_datagram_sockets(),
+            ),
+            (ProcessPolicy::default(), socket_domains(Vec::new())),
+            (
+                ProcessPolicy::default(),
+                socket_domains(vec![AF_UNIX, 2, 10]).deny_unix_datagram_sockets(),
+            ),
+            (blocked(&["getpid", "clone3"]), SeccompOptions::default()),
+            (
+                blocked(&["connect"]),
+                SeccompOptions::default().notify_connect(),
+            ),
+            (
+                blocked(&["socket", "clone", "execveat"]),
+                SeccompOptions::deny_network_socket_domains().deny_unix_datagram_sockets(),
+            ),
+            (
+                blocked(&["read", "unshare", "socketpair"]),
+                all_allowances.notify_connect(),
+            ),
+        ];
+        cases
+            .into_iter()
+            .map(|(policy, options)| SeccompFilterSpec::from_policy(&policy, options).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn generated_bpf_matches_decision_model_for_every_syscall_number() {
+        let interesting_args = [
+            0,
+            1,
+            2,
+            3,
+            5,
+            10,
+            16,
+            17,
+            u64::from(SOCK_DGRAM | libc::SOCK_CLOEXEC as u32),
+            u64::from(SOCK_DGRAM | libc::SOCK_NONBLOCK as u32),
+            u64::from(AT_EMPTY_PATH),
+            u64::from(AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW as u32),
+            libc::CLONE_NEWUSER as u64,
+            libc::CLONE_NEWNET as u64,
+            u64::from(DANGEROUS_UNSHARE_FLAGS),
+            (libc::CLONE_VM
+                | libc::CLONE_FS
+                | libc::CLONE_FILES
+                | libc::CLONE_SIGHAND
+                | libc::CLONE_THREAD) as u64,
+            u64::from(u32::MAX),
+            1 << 32,
+            (1 << 32) | u64::from(AF_UNIX),
+            u64::MAX,
+        ];
+        let argument_rule_syscalls = [
+            SYS_SOCKET,
+            SYS_SOCKETPAIR,
+            SYS_CONNECT,
+            SYS_CLONE,
+            SYS_UNSHARE,
+            SYS_EXECVEAT,
+            SYS_CLONE3,
+        ];
+        let syscall_numbers: Vec<u32> = (0..1024)
+            .chain((0..1024).map(|nr| 0x4000_0000 | nr))
+            .chain([
+                0x3fff_ffff,
+                0x7fff_ffff,
+                0x8000_0000,
+                u32::MAX - 1,
+                u32::MAX,
+            ])
+            .collect();
+        for spec in filter_spec_variants() {
+            let insns = spec.to_bpf();
+            let check = |arch: u32, syscall_nr: u32, args: [u64; 6]| {
+                assert_eq!(
+                    decode_seccomp_action(interpret_bpf(&insns, arch, syscall_nr, args)),
+                    spec.decision_for(arch, syscall_nr, args),
+                    "arch {arch:#x}, syscall {syscall_nr}, args {args:?}, spec {spec:?}"
+                );
+            };
+            for &syscall_nr in &syscall_numbers {
+                for arch in [AUDIT_ARCH_X86_64, 0x4000_0003, 0, u32::MAX] {
+                    check(arch, syscall_nr, [0; 6]);
+                }
+                check(AUDIT_ARCH_X86_64, syscall_nr, [u64::MAX; 6]);
+                let mut socket_and_flag_args =
+                    [u64::from(AF_UNIX), u64::from(SOCK_DGRAM), 0, 0, 0, 0];
+                socket_and_flag_args[EXECVEAT_FLAGS_ARG] = u64::from(AT_EMPTY_PATH);
+                check(AUDIT_ARCH_X86_64, syscall_nr, socket_and_flag_args);
+            }
+            for &syscall_nr in &argument_rule_syscalls {
+                for &first in &interesting_args {
+                    for &second in &interesting_args {
+                        for &flags in &interesting_args {
+                            let mut args = [first, second, 0, 0, 0, 0];
+                            args[EXECVEAT_FLAGS_ARG] = flags;
+                            check(AUDIT_ARCH_X86_64, syscall_nr, args);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_bpf_reaches_every_verdict_in_few_instructions() {
+        for spec in filter_spec_variants() {
+            let insns = spec.to_bpf();
+            let mut longest = 0;
+            for syscall_nr in 0..1024 {
+                let (_, steps) =
+                    interpret_bpf_counting_steps(&insns, AUDIT_ARCH_X86_64, syscall_nr, [0; 6]);
+                longest = longest.max(steps);
+            }
+            assert!(
+                insns.len() <= 200 && longest <= 24,
+                "{} instructions, longest path {longest}",
+                insns.len()
+            );
+        }
+    }
+
     #[test]
     fn exported_bpf_roundtrip_preserves_action_matrix() {
         let default_filter = prepare_seccomp(&ProcessPolicy::default()).unwrap();
@@ -3108,13 +3377,25 @@ mod tests {
     }
 
     fn interpret_bpf(insns: &[BpfInsn], arch: u32, syscall_nr: u32, args: [u64; 6]) -> u32 {
+        interpret_bpf_counting_steps(insns, arch, syscall_nr, args).0
+    }
+
+    /// The filter's return and the number of instructions it ran.
+    fn interpret_bpf_counting_steps(
+        insns: &[BpfInsn],
+        arch: u32,
+        syscall_nr: u32,
+        args: [u64; 6],
+    ) -> (u32, usize) {
         let mut pc = 0usize;
         let mut accumulator = 0u32;
+        let mut steps = 0usize;
 
         loop {
             let insn = insns
                 .get(pc)
                 .unwrap_or_else(|| panic!("seccomp BPF program fell off at pc {pc}"));
+            steps += 1;
             match insn.code {
                 code if code == (BPF_LD | BPF_W | BPF_ABS) => {
                     accumulator = load_seccomp_word(insn.k, arch, syscall_nr, args);
@@ -3122,6 +3403,14 @@ mod tests {
                 }
                 code if code == (BPF_JMP | BPF_JEQ | BPF_K) => {
                     let skip = if accumulator == insn.k {
+                        insn.jt
+                    } else {
+                        insn.jf
+                    };
+                    pc += 1 + usize::from(skip);
+                }
+                code if code == (BPF_JMP | BPF_JGE | BPF_K) => {
+                    let skip = if accumulator >= insn.k {
                         insn.jt
                     } else {
                         insn.jf
@@ -3140,7 +3429,7 @@ mod tests {
                     accumulator &= insn.k;
                     pc += 1;
                 }
-                code if code == (BPF_RET | BPF_K) => return insn.k,
+                code if code == (BPF_RET | BPF_K) => return (insn.k, steps),
                 other => panic!("unsupported seccomp BPF opcode {other:#x} at pc {pc}"),
             }
         }
