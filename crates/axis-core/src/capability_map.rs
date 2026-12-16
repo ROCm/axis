@@ -291,6 +291,12 @@ pub fn validate_backend_capability_map(backend: &BackendCapabilities) -> Result<
         &mut problems,
     );
     validate_support(
+        &backend.network.loopback,
+        "network.loopback",
+        &declared,
+        &mut problems,
+    );
+    validate_support(
         &backend.network.cooperative_proxy,
         "network.cooperative_proxy",
         &declared,
@@ -492,6 +498,11 @@ fn axis_native_linux() -> BackendCapabilities {
         host_dependency::AXIS_NETNS_HELPER,
         host_dependency::LINUX_SECCOMP_NOTIFY,
     ]);
+    let loopback = deps_support([
+        host_dependency::LINUX_USERNS,
+        host_dependency::LINUX_NETNS,
+        host_dependency::LINUX_SECCOMP_BPF,
+    ]);
 
     BackendCapabilities {
         platform: BackendPlatform::Linux,
@@ -502,6 +513,7 @@ fn axis_native_linux() -> BackendCapabilities {
             host_dependency::LINUX_SECCOMP_BPF,
             host_dependency::LINUX_SECCOMP_NOTIFY,
             host_dependency::LINUX_NETNS,
+            host_dependency::LINUX_USERNS,
             host_dependency::AXIS_NETNS_HELPER,
             host_dependency::LINUX_CGROUP_V2,
         ]),
@@ -532,6 +544,7 @@ fn axis_native_linux() -> BackendCapabilities {
             allow: CapabilitySupport::Exact,
             block: seccomp,
             strict_proxy,
+            loopback,
             cooperative_proxy: CapabilitySupport::unsupported(
                 "cooperative proxy environment variables are not an AXIS-native network boundary",
             ),
@@ -620,6 +633,7 @@ fn mxc_linux_bubblewrap() -> BackendCapabilities {
                 host_dependency::LINUX_STRICT_PROXY,
                 host_dependency::LINUX_SLIRP4NETNS,
             ]),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "MXC cooperative proxy relies on proxy environment variables and cannot stop direct sockets",
             ),
@@ -696,6 +710,7 @@ fn mxc_linux_lxc() -> BackendCapabilities {
                 host_dependency::LINUX_LXC,
                 host_dependency::LINUX_NETNS,
             ]),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy behavior is not a fail-closed network boundary",
             ),
@@ -803,6 +818,7 @@ fn axis_native_macos_seatbelt() -> BackendCapabilities {
             strict_proxy: CapabilitySupport::weaker(
                 "Seatbelt denies direct network access and opens only the AXIS proxy port on loopback, but macOS bypass evidence is not mapped, so AXIS does not claim exact strict proxy isolation",
             ),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "proxy environment variables are advisory and can be ignored by clients",
             ),
@@ -889,6 +905,7 @@ fn mxc_macos_seatbelt() -> BackendCapabilities {
             strict_proxy: CapabilitySupport::weaker(
                 "MXC Seatbelt proxy support is not proven as a strict AXIS proxy boundary",
             ),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy environment variables cannot prevent direct clients from bypassing policy",
             ),
@@ -962,6 +979,7 @@ fn axis_native_windows() -> BackendCapabilities {
             allow: unavailable.clone(),
             block: unavailable.clone(),
             strict_proxy: unavailable.clone(),
+            loopback: unavailable.clone(),
             cooperative_proxy: unavailable.clone(),
             endpoint_policy: unavailable.clone(),
             binary_attribution: unavailable.clone(),
@@ -1060,6 +1078,7 @@ fn mxc_windows_processcontainer() -> BackendCapabilities {
                 host_dependency::MXC_EXECUTOR,
                 host_dependency::WINDOWS_PROCESS_CONTAINER,
             ]),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy environment variables cannot prevent direct socket bypass",
             ),
@@ -1189,6 +1208,7 @@ fn mxc_windows_wslc() -> BackendCapabilities {
             strict_proxy: CapabilitySupport::unsupported(
                 "MXC WSLC strict proxy routing is not mapped as a fail-closed AXIS boundary",
             ),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy environment variables cannot prevent direct socket bypass",
             ),
@@ -1298,6 +1318,7 @@ fn vm_backend<const N: usize>(
             strict_proxy: CapabilitySupport::weaker(
                 "VM network isolation can be strong, but AXIS strict proxy routing and bypass evidence are not mapped",
             ),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy environment variables cannot prevent direct socket bypass",
             ),
@@ -1400,6 +1421,7 @@ fn windows_vm_like_backend<const N: usize>(
             strict_proxy: CapabilitySupport::weaker(
                 "Windows VM-style networking can isolate guests, but AXIS strict proxy routing is not mapped",
             ),
+            loopback: no_private_loopback(),
             cooperative_proxy: CapabilitySupport::weaker(
                 "cooperative proxy environment variables cannot prevent direct socket bypass",
             ),
@@ -1448,6 +1470,12 @@ fn axis_credentials() -> CredentialCapabilities {
         host_boundary_injection: CapabilitySupport::AxisOwned,
         placeholder_projection: CapabilitySupport::AxisOwned,
     }
+}
+
+fn no_private_loopback() -> CapabilitySupport {
+    CapabilitySupport::unsupported(
+        "only the native Linux backend gives the workload a private network namespace with nothing but loopback",
+    )
 }
 
 fn unsupported_l7_policy() -> CapabilitySupport {

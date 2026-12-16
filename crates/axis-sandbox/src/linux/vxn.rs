@@ -207,6 +207,13 @@ impl VxnSandbox {
                         .into(),
                 ));
             }
+            NetworkMode::Loopback => {
+                return Err(SandboxError::Unsupported(
+                    "vxn backend does not enforce 'loopback' network mode; only the \
+                     native Linux backend does"
+                        .into(),
+                ));
+            }
         }
 
         // Per-run env: pass SandboxConfig.env as one opaque base64 blob in the

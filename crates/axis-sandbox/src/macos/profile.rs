@@ -101,7 +101,8 @@ pub fn generate_profile(policy: &Policy, workspace: &Path, proxy_port: u16) -> S
     // ── Network ──
     sb.push_str(";; Network\n");
     match policy.network.mode {
-        axis_core::policy::NetworkMode::Block => {
+        // Loopback is refused before launch on macOS; deny stands in.
+        axis_core::policy::NetworkMode::Block | axis_core::policy::NetworkMode::Loopback => {
             sb.push_str("(deny network*)\n");
         }
         axis_core::policy::NetworkMode::Allow => {

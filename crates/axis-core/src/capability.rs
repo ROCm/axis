@@ -105,6 +105,7 @@ pub struct NetworkCapabilities {
     pub allow: CapabilitySupport,
     pub block: CapabilitySupport,
     pub strict_proxy: CapabilitySupport,
+    pub loopback: CapabilitySupport,
     pub cooperative_proxy: CapabilitySupport,
     pub endpoint_policy: CapabilitySupport,
     pub binary_attribution: CapabilitySupport,
@@ -669,6 +670,14 @@ fn requirements_for_policy(
                 &backend.network.strict_proxy,
             );
         }
+        NetworkMode::Loopback => {
+            push(
+                &mut requirements,
+                PolicySurface::Network,
+                "network.loopback",
+                &backend.network.loopback,
+            );
+        }
     }
     if !policy.network.policies.is_empty() {
         push(
@@ -985,6 +994,7 @@ mod tests {
                 allow: CapabilitySupport::exact(),
                 block: CapabilitySupport::exact(),
                 strict_proxy: CapabilitySupport::exact(),
+                loopback: CapabilitySupport::unsupported("no private loopback"),
                 cooperative_proxy: CapabilitySupport::weaker("proxy environment only"),
                 endpoint_policy: CapabilitySupport::axis_owned(),
                 binary_attribution: CapabilitySupport::axis_owned(),

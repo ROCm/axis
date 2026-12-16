@@ -2579,6 +2579,7 @@ mod tests {
                 NetworkMode::Allow => VmBackendNetworkMode::Allow,
                 NetworkMode::Block => VmBackendNetworkMode::Block,
                 NetworkMode::Proxy => VmBackendNetworkMode::StrictProxy,
+                NetworkMode::Loopback => unreachable!("no VM backend network mode for loopback"),
             };
             spec
         })

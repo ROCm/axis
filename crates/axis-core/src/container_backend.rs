@@ -265,7 +265,7 @@ pub fn build_container_backend_execution_spec(
         bind_mounts: launch.bind_mounts,
         destroy_on_exit: launch.destroy_on_exit,
         filesystem: container_filesystem_spec(policy),
-        network: container_network_spec(policy),
+        network: container_network_spec(policy)?,
         resources: ContainerBackendResourceSpec {
             max_processes: policy.process.effective_max_processes(),
             max_memory_mb: policy.process.max_memory_mb,
@@ -282,12 +282,19 @@ fn container_filesystem_spec(policy: &Policy) -> ContainerBackendFilesystemSpec 
     }
 }
 
-fn container_network_spec(policy: &Policy) -> ContainerBackendNetworkSpec {
-    ContainerBackendNetworkSpec {
+fn container_network_spec(
+    policy: &Policy,
+) -> Result<ContainerBackendNetworkSpec, ContainerBackendSpecError> {
+    Ok(ContainerBackendNetworkSpec {
         mode: match policy.network.mode {
             NetworkMode::Allow => ContainerBackendNetworkMode::Allow,
             NetworkMode::Block => ContainerBackendNetworkMode::Block,
             NetworkMode::Proxy => ContainerBackendNetworkMode::StrictProxy,
+            NetworkMode::Loopback => {
+                return Err(ContainerBackendSpecError::RejectedBeforeConfig(
+                    crate::policy::LOOPBACK_HAS_NO_BACKEND_CONFIG.into(),
+                ));
+            }
         },
         endpoint_policy_names: policy
             .network
@@ -300,7 +307,7 @@ fn container_network_spec(policy: &Policy) -> ContainerBackendNetworkSpec {
             .policies
             .iter()
             .any(|policy| !policy.binaries.is_empty()),
-    }
+    })
 }
 
 fn plan_container_launch_options(
@@ -630,6 +637,20 @@ mod tests {
             ContainerBackendSpecError::RejectedBeforeConfig(_)
         ));
         assert!(err.to_string().contains("container.storage"));
+    }
+
+    #[test]
+    fn container_execution_spec_refuses_loopback_network() {
+        let err = build_container_backend_execution_spec(
+            &policy(NetworkMode::Loopback),
+            BackendCapabilityMapId::MxcLinuxLxc,
+            lxc_launch(),
+            &present_runtime_for_backend(BackendCapabilityMapId::MxcLinuxLxc),
+            &PlannerOptions::new(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("loopback"), "{err}");
     }
 
     #[test]
