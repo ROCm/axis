@@ -150,13 +150,16 @@ class WorkflowStructureTests(unittest.TestCase):
         cases = (
             (self.release, verifier.verify_release_workflow, "identity"),
             (self.release, verifier.verify_release_workflow, "gate"),
+            (self.release, verifier.verify_release_workflow, "notices"),
             (self.release, verifier.verify_release_workflow, "package-linux"),
             (self.release, verifier.verify_release_workflow, "sbom"),
             (self.release, verifier.verify_release_workflow, "release"),
             (self.nightly, verifier.verify_nightly_workflow, "source"),
             (self.nightly, verifier.verify_nightly_workflow, "gate"),
+            (self.nightly, verifier.verify_nightly_workflow, "notices"),
             (self.nightly, verifier.verify_nightly_workflow, "sbom"),
             (self.nightly, verifier.verify_nightly_workflow, "publish"),
+            (self.ci, verifier.verify_ci_workflow, "notices"),
         )
         for original, verify, job_name in cases:
             missing_setup = copy.deepcopy(original)
@@ -1087,6 +1090,227 @@ class WorkflowStructureTests(unittest.TestCase):
                 verifier.WorkflowError, message
             ):
                 verifier.verify_pr_labels_workflow(document)
+
+    def test_notices_generation_is_identical_in_ci_nightly_and_release(self):
+        for original, verify in (
+            (self.ci, verifier.verify_ci_workflow),
+            (self.nightly, verifier.verify_nightly_workflow),
+            (self.release, verifier.verify_release_workflow),
+        ):
+            mutations = []
+
+            for run in (
+                "python3 scripts/generate_third_party_notices.py --write",
+                "python3 scripts/generate_third_party_notices.py --check "
+                '--expected-mxc-ref "$MXC_REF"',
+                "echo 'python3 scripts/generate_third_party_notices.py --write "
+                '--expected-mxc-ref "$MXC_REF"\'',
+            ):
+                document = copy.deepcopy(original)
+                self.find_step(document, "notices", "Generate third-party notices")[
+                    "run"
+                ] = run
+                mutations.append((run, document, "not exact"))
+
+            scripted = copy.deepcopy(original)
+            self.find_step(scripted, "notices", "Install GUI frontend dependencies")[
+                "run"
+            ] = "npm ci --prefix gui/shared"
+            mutations.append(
+                ("install scripts", scripted, "exact reviewed step sequence")
+            )
+
+            no_upload = copy.deepcopy(original)
+            no_upload["jobs"]["notices"]["steps"] = [
+                step
+                for step in no_upload["jobs"]["notices"]["steps"]
+                if step.get("uses") != verifier.UPLOAD_ARTIFACT_ACTION
+            ]
+            mutations.append(("no upload", no_upload, "exact reviewed step sequence"))
+
+            renamed = copy.deepcopy(original)
+            upload = next(
+                step
+                for step in renamed["jobs"]["notices"]["steps"]
+                if step.get("uses") == verifier.UPLOAD_ARTIFACT_ACTION
+            )
+            upload["with"]["name"] = "axis-notices"
+            mutations.append(("artifact name", renamed, "exact reviewed step sequence"))
+
+            for key, value, message in (
+                ("env", {"MXC_REF": "main"}, "unreviewed fields"),
+                (
+                    "permissions",
+                    {"contents": "write"},
+                    "unreviewed fields|unexpected job permissions",
+                ),
+                (
+                    "continue-on-error",
+                    True,
+                    "unreviewed fields|must not continue on error",
+                ),
+                ("if", False, "unreviewed fields|disabling condition"),
+            ):
+                document = copy.deepcopy(original)
+                document["jobs"]["notices"][key] = value
+                mutations.append((key, document, message))
+
+            for label, document, message in mutations:
+                with self.subTest(
+                    workflow=original["name"], mutation=label
+                ), self.assertRaisesRegex(verifier.WorkflowError, message):
+                    verify(document)
+
+    def test_every_archive_and_package_consumes_generated_notices(self):
+        mutations = []
+        for original, verify, job_name in (
+            (self.release, verifier.verify_release_workflow, "gui"),
+            (self.release, verifier.verify_release_workflow, "build"),
+            (self.release, verifier.verify_release_workflow, "package-linux"),
+            (self.nightly, verifier.verify_nightly_workflow, "gui"),
+            (self.nightly, verifier.verify_nightly_workflow, "build"),
+            (self.ci, verifier.verify_ci_workflow, "test-linux"),
+            (self.ci, verifier.verify_ci_workflow, "publication-gate"),
+        ):
+            document = copy.deepcopy(original)
+            document["jobs"][job_name]["needs"].remove("notices")
+            mutations.append((job_name, verify, document, "wrong dependencies"))
+
+        ci_gui = copy.deepcopy(self.ci)
+        ci_gui["jobs"]["gui-release-validation"]["needs"] = "changes"
+        mutations.append(
+            ("CI GUI", verifier.verify_ci_workflow, ci_gui, "wrong dependencies")
+        )
+
+        for original, verify, job_name, consumer in (
+            (self.release, verifier.verify_release_workflow, "build", "Package (Unix)"),
+            (self.release, verifier.verify_release_workflow, "package-linux", "Build .deb"),
+            (self.nightly, verifier.verify_nightly_workflow, "build", "Package (Unix)"),
+            (
+                self.ci,
+                verifier.verify_ci_workflow,
+                "test-linux",
+                "Linux MXC packaging contract",
+            ),
+            (
+                self.gui,
+                verifier.verify_gui_workflow,
+                "build-macos",
+                "Package deterministic macOS archive",
+            ),
+            (
+                self.gui,
+                verifier.verify_gui_workflow,
+                "build-linux",
+                "Package deterministic Linux archive",
+            ),
+            (
+                self.gui,
+                verifier.verify_gui_workflow,
+                "build-windows",
+                "Package deterministic Windows archive",
+            ),
+        ):
+            missing = copy.deepcopy(original)
+            steps = missing["jobs"][job_name]["steps"]
+            steps.remove(verifier.NOTICES_DOWNLOAD_STEP)
+            mutations.append((f"{job_name} missing", verify, missing, "download"))
+
+            late = copy.deepcopy(original)
+            steps = late["jobs"][job_name]["steps"]
+            steps.remove(verifier.NOTICES_DOWNLOAD_STEP)
+            consumer_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("name") == consumer
+            )
+            steps.insert(consumer_index + 1, verifier.NOTICES_DOWNLOAD_STEP)
+            mutations.append((f"{job_name} late", verify, late, "download"))
+
+        for label, verify, document, message in mutations:
+            with self.subTest(mutation=label), self.assertRaisesRegex(
+                verifier.WorkflowError, message
+            ):
+                verify(document)
+
+    def test_archive_verification_requires_generated_notices(self):
+        mutations = []
+        for original, verify, unix_name, windows_name in (
+            (
+                self.release,
+                verifier.verify_release_workflow,
+                "Verify Unix release archive",
+                "Verify Windows release archive",
+            ),
+            (
+                self.nightly,
+                verifier.verify_nightly_workflow,
+                "Verify Unix nightly archive",
+                "Verify Windows nightly archive",
+            ),
+        ):
+            for step_name, message in (
+                (unix_name, "required command order"),
+                (windows_name, "not exact"),
+                ("Package (Unix)", "not exact"),
+                ("Package (Windows)", "not exact"),
+            ):
+                document = copy.deepcopy(original)
+                step = self.find_step(document, "build", step_name)
+                step["run"] = (
+                    step["run"]
+                    .replace(" --require THIRD_PARTY_NOTICES.md", "")
+                    .replace("\n--require THIRD_PARTY_NOTICES.md", "")
+                    .replace(" THIRD_PARTY_NOTICES.md", "")
+                )
+                mutations.append((step_name, verify, document, message))
+
+        for job_name, step_name in (
+            ("build-macos", "Package deterministic macOS archive"),
+            ("build-linux", "Package deterministic Linux archive"),
+        ):
+            for old, new in (
+                (" \\\n  --require THIRD_PARTY_NOTICES.md", ""),
+                ("cp LICENSE THIRD_PARTY_NOTICES.md", "cp LICENSE"),
+            ):
+                document = copy.deepcopy(self.gui)
+                step = self.find_step(document, job_name, step_name)
+                self.assertIn(old, step["run"])
+                step["run"] = step["run"].replace(old, new)
+                mutations.append(
+                    (f"{job_name} {new!r}", verifier.verify_gui_workflow, document, "required command")
+                )
+
+        ci = copy.deepcopy(self.ci)
+        step = self.find_step(
+            ci, "test-linux", "Assemble and install release archive without privileges"
+        )
+        step["run"] = step["run"].replace(" THIRD_PARTY_NOTICES.md", "")
+        mutations.append(("CI archive", verifier.verify_ci_workflow, ci, "required command"))
+
+        for label, verify, document, message in mutations:
+            with self.subTest(mutation=label), self.assertRaisesRegex(
+                verifier.WorkflowError, message
+            ):
+                verify(document)
+
+    def test_gui_workflow_only_runs_for_callers_that_generate_notices(self):
+        dispatched = copy.deepcopy(self.gui)
+        dispatched["on"]["workflow_dispatch"] = None
+        with self.assertRaisesRegex(verifier.WorkflowError, "only through workflow_call"):
+            verifier.verify_gui_workflow(dispatched)
+
+        for workflow, verify in (
+            (self.gui, verifier.verify_gui_workflow),
+            (self.ci, verifier.verify_ci_workflow),
+            (self.release, verifier.verify_release_workflow),
+        ):
+            document = copy.deepcopy(workflow)
+            document["env"]["NODE_VERSION"] = "22"
+            with self.subTest(workflow=workflow["name"]), self.assertRaisesRegex(
+                verifier.WorkflowError, "wrong NODE_VERSION"
+            ):
+                verify(document)
 
     def test_rejects_duplicate_yaml_keys(self):
         path = self.write_workflow(

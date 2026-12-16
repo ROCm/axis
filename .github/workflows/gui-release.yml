@@ -1,8 +1,8 @@
 name: GUI Release Build
 
 on:
+  # Callers must upload the third-party-notices artifact before calling.
   workflow_call:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -56,13 +56,16 @@ jobs:
         with:
           name: frontend-dist
           path: gui/macos/AXIS/Resources/web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
       - run: cd gui/macos && swift build -c release
       - name: Package deterministic macOS archive
         run: |
           set -euo pipefail
           mkdir -p release/axis-desktop-macos-aarch64
           cp gui/macos/.build/release/AXIS release/axis-desktop-macos-aarch64/AXIS
-          cp LICENSE release/axis-desktop-macos-aarch64/
+          cp LICENSE THIRD_PARTY_NOTICES.md release/axis-desktop-macos-aarch64/
           cp packaging/runtime/gui-macos.json release/axis-desktop-macos-aarch64/RUNTIME_DEPENDENCIES.json
           cp packaging/reproducibility/gui-macos.json release/axis-desktop-macos-aarch64/REPRODUCIBILITY.json
           resource_bundle="$(find gui/macos/.build -type d -path '*/release/AXIS_*.bundle' -print -quit)"
@@ -84,7 +87,8 @@ jobs:
           cd ..
           python3 scripts/verify_release_archive.py \
             release/axis-desktop-macos-aarch64.tar.gz axis-desktop-macos-aarch64 \
-            --require AXIS --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json
+            --require AXIS --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json \
+            --require THIRD_PARTY_NOTICES.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: axis-desktop-macos-aarch64
@@ -103,6 +107,9 @@ jobs:
         with:
           name: frontend-dist
           path: gui/linux/data/web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
       - name: Install GTK4 + WebKitGTK dev packages
         run: |
           sudo apt-get update
@@ -123,7 +130,7 @@ jobs:
           mkdir -p release/axis-desktop-linux-x86_64
           cp gui/linux/target/release/axis-desktop release/axis-desktop-linux-x86_64/
           cp -R gui/linux/data/web release/axis-desktop-linux-x86_64/web
-          cp LICENSE release/axis-desktop-linux-x86_64/
+          cp LICENSE THIRD_PARTY_NOTICES.md release/axis-desktop-linux-x86_64/
           cp packaging/runtime/gui-linux.json release/axis-desktop-linux-x86_64/RUNTIME_DEPENDENCIES.json
           cp packaging/reproducibility/gui-linux.json release/axis-desktop-linux-x86_64/REPRODUCIBILITY.json
           test -f release/axis-desktop-linux-x86_64/web/index.html
@@ -137,7 +144,8 @@ jobs:
           python3 scripts/verify_release_archive.py \
             release/axis-desktop-linux-x86_64.tar.gz axis-desktop-linux-x86_64 \
             --require axis-desktop --require web/index.html \
-            --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json
+            --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json \
+            --require THIRD_PARTY_NOTICES.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: axis-desktop-linux-x86_64
@@ -156,6 +164,9 @@ jobs:
         with:
           name: frontend-dist
           path: gui/shared/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
@@ -171,6 +182,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression
           $source = (Resolve-Path gui/windows/axis-desktop-windows-x86_64).Path
           Copy-Item LICENSE (Join-Path $source "LICENSE")
+          Copy-Item THIRD_PARTY_NOTICES.md (Join-Path $source "THIRD_PARTY_NOTICES.md")
           Copy-Item packaging/runtime/gui-windows.json (Join-Path $source "RUNTIME_DEPENDENCIES.json")
           Copy-Item packaging/reproducibility/gui-windows.json (Join-Path $source "REPRODUCIBILITY.json")
           $archive = Join-Path (Split-Path $source -Parent) "axis-desktop-windows-x86_64.zip"
@@ -203,7 +215,8 @@ jobs:
           python scripts/verify_release_archive.py `
             "$archive" axis-desktop-windows-x86_64 `
             --require AXIS.exe --require web/index.html `
-            --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json
+            --require RUNTIME_DEPENDENCIES.json --require REPRODUCIBILITY.json `
+            --require THIRD_PARTY_NOTICES.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: axis-desktop-windows-x86_64

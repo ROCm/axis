@@ -140,6 +140,35 @@ class ReleaseArchiveTests(unittest.TestCase):
             ):
                 verifier.verify_archive(archive, "axis-test", ["axis"], self.root)
 
+    def test_required_third_party_notices_must_match_generated_copy(self):
+        (self.root / "THIRD_PARTY_NOTICES.md").write_bytes(b"generated notices\n")
+        required = ["axis", "THIRD_PARTY_NOTICES.md"]
+        members = self.members() | {
+            "axis-test/THIRD_PARTY_NOTICES.md": b"generated notices\n"
+        }
+        for archive in (self.write_tar(members), self.write_zip(members)):
+            with self.subTest(archive=archive.suffix):
+                verifier.verify_archive(archive, "axis-test", required, self.root)
+
+        for archive in (self.write_tar(), self.write_zip()):
+            with self.subTest(archive=archive.suffix, case="missing"), self.assertRaisesRegex(
+                verifier.ArchiveError, "missing regular"
+            ):
+                verifier.verify_archive(archive, "axis-test", required, self.root)
+
+        members["axis-test/THIRD_PARTY_NOTICES.md"] = b"stale notices\n"
+        for archive in (self.write_tar(members), self.write_zip(members)):
+            with self.subTest(archive=archive.suffix, case="stale"), self.assertRaisesRegex(
+                verifier.ArchiveError, "differs from repository"
+            ):
+                verifier.verify_archive(archive, "axis-test", required, self.root)
+
+        (self.root / "THIRD_PARTY_NOTICES.md").unlink()
+        with self.assertRaisesRegex(verifier.ArchiveError, "failed to read repository"):
+            verifier.verify_archive(
+                self.write_tar(members), "axis-test", required, self.root
+            )
+
     def test_rejects_path_traversal_absolute_backslash_wrong_root_and_path_limits(self):
         for name in [
             "../escape",

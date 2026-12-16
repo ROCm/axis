@@ -30,7 +30,11 @@ from bounded_tar import (
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
-LEGAL_FILES = ("LICENSE",)
+# Every archive carries LICENSE. THIRD_PARTY_NOTICES.md is generated at release
+# time, so callers --require it; either way the archived bytes must match the
+# copy at the repository root.
+REQUIRED_LEGAL_FILES = ("LICENSE",)
+LEGAL_FILES = (*REQUIRED_LEGAL_FILES, "THIRD_PARTY_NOTICES.md")
 MAX_COMPRESSED_ARCHIVE_SIZE = 256 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 20_000
 MAX_ARCHIVE_MEMBER_SIZE = 128 * 1024 * 1024
@@ -628,7 +632,7 @@ def verify_archive(
     else:
         raise ArchiveError(f"unsupported release archive format: {archive}")
 
-    for relative in [*LEGAL_FILES, *required]:
+    for relative in [*REQUIRED_LEGAL_FILES, *required]:
         path = validate_relative_requirement(relative)
         archived_name = str(PurePosixPath(root) / path)
         if archived_name not in members.files:

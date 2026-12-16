@@ -15,6 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   SOURCE_DATE_EPOCH: "315532800"
   RUST_TOOLCHAIN: 1.95.0
+  NODE_VERSION: 22.23.1
   CARGO_DEB_VERSION: 3.6.4
   CARGO_GENERATE_RPM_VERSION: 0.21.0
   MXC_REPOSITORY: https://github.com/microsoft/mxc
@@ -113,16 +114,66 @@ jobs:
             rm -f "$state"
           fi
 
+  notices:
+    name: Generate third-party notices
+    needs: [identity, gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install release process supervisor
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y bubblewrap
+          if ! bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / -- true; then
+            userns_restriction="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+            test "$userns_restriction" = "1"
+            printf '%s\n' "$userns_restriction" > "$RUNNER_TEMP/axis-release-apparmor-userns"
+            sudo -n sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / -- true
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install GUI frontend dependencies
+        run: npm ci --ignore-scripts --prefix gui/shared
+      - name: Generate third-party notices
+        run: python3 scripts/generate_third_party_notices.py --write --expected-mxc-ref "$MXC_REF"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-notices
+          path: THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+      - name: Restore release process supervisor
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/axis-release-apparmor-userns"
+          if [ -f "$state" ]; then
+            sudo -n sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$(cat "$state")"
+            rm -f "$state"
+          fi
+
   gui:
     name: GUI release artifacts
-    needs: [identity, gate]
+    needs: [identity, gate, notices]
     uses: ./.github/workflows/gui-release.yml
     permissions:
       contents: read
 
   build:
     name: Build (${{ matrix.target }})
-    needs: [identity, gate]
+    needs: [identity, gate, notices]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -218,12 +269,16 @@ jobs:
           cmp "$RUNNER_TEMP/lxc-exec.first" "$mxc_dir/src/target/release/lxc-exec"
           cp "$mxc_dir/src/target/release/lxc-exec" "target/$TARGET/release/lxc-exec"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         env:
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-        run: scripts/package_unix_archive.sh "$PLATFORM" "target/$TARGET/release" README.md
+        run: scripts/package_unix_archive.sh "$PLATFORM" "target/$TARGET/release" README.md THIRD_PARTY_NOTICES.md
 
       - name: Verify Unix release archive
         if: runner.os != 'Windows'
@@ -233,7 +288,7 @@ jobs:
           archive="dist/axis-$PLATFORM.tar.gz"
           archive_root="axis-$PLATFORM"
           required=(--require axis --require axisd)
-          required+=(--require REPRODUCIBILITY.json)
+          required+=(--require REPRODUCIBILITY.json --require THIRD_PARTY_NOTICES.md)
           if [ "$PLATFORM" = "linux-x86_64" ]; then
             required+=(--require lxc-exec --require axis-seccomp-launcher --require axis-netns-helper --require RUNTIME_DEPENDENCIES.json)
             tar tzf "$archive" | grep -F "$archive_root/lxc-exec"
@@ -246,7 +301,7 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-        run: .\scripts\package_windows_archive.ps1 "target/$env:TARGET/release" README.md
+        run: .\scripts\package_windows_archive.ps1 "target/$env:TARGET/release" README.md THIRD_PARTY_NOTICES.md
 
       - name: Verify Windows release archive
         if: runner.os == 'Windows'
@@ -262,6 +317,7 @@ jobs:
           --require wxc-exec.exe
           --require axis-ssh-proxy.exe
           --require REPRODUCIBILITY.json
+          --require THIRD_PARTY_NOTICES.md
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -273,7 +329,7 @@ jobs:
     name: Linux packages
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    needs: build
+    needs: [build, notices]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -310,6 +366,10 @@ jobs:
           git -C "$mxc_dir" checkout "$MXC_REF"
           cargo build --release --manifest-path "$mxc_dir/src/Cargo.toml" -p lxc --no-default-features --locked
           cp "$mxc_dir/src/target/release/lxc-exec" target/release/lxc-exec
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
 
       - name: Build .deb
         run: |
