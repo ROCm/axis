@@ -128,6 +128,7 @@ network:
         connect_attribution: None,
         enable_identity_diagnostics: false,
         timing_tx: None,
+        audit_tx: None,
         unauthenticated_loopback: true,
     };
 
@@ -316,6 +317,7 @@ async fn main() {
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: true,
         };
         let _proxy = axis_proxy::proxy::AxisProxy::new(config).unwrap();
