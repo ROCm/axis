@@ -1169,7 +1169,6 @@ class WorkflowStructureTests(unittest.TestCase):
             (self.release, verifier.verify_release_workflow, "package-linux"),
             (self.nightly, verifier.verify_nightly_workflow, "gui"),
             (self.nightly, verifier.verify_nightly_workflow, "build"),
-            (self.ci, verifier.verify_ci_workflow, "test-linux"),
             (self.ci, verifier.verify_ci_workflow, "publication-gate"),
         ):
             document = copy.deepcopy(original)
@@ -1186,12 +1185,6 @@ class WorkflowStructureTests(unittest.TestCase):
             (self.release, verifier.verify_release_workflow, "build", "Package (Unix)"),
             (self.release, verifier.verify_release_workflow, "package-linux", "Build .deb"),
             (self.nightly, verifier.verify_nightly_workflow, "build", "Package (Unix)"),
-            (
-                self.ci,
-                verifier.verify_ci_workflow,
-                "test-linux",
-                "Linux MXC packaging contract",
-            ),
             (
                 self.gui,
                 verifier.verify_gui_workflow,
@@ -1281,18 +1274,71 @@ class WorkflowStructureTests(unittest.TestCase):
                     (f"{job_name} {new!r}", verifier.verify_gui_workflow, document, "required command")
                 )
 
-        ci = copy.deepcopy(self.ci)
-        step = self.find_step(
-            ci, "test-linux", "Assemble and install release archive without privileges"
-        )
-        step["run"] = step["run"].replace(" THIRD_PARTY_NOTICES.md", "")
-        mutations.append(("CI archive", verifier.verify_ci_workflow, ci, "required command"))
-
         for label, verify, document, message in mutations:
             with self.subTest(mutation=label), self.assertRaisesRegex(
                 verifier.WorkflowError, message
             ):
                 verify(document)
+
+    def test_ci_linux_packaging_uses_placeholder_without_waiting_for_notices(self):
+        placeholder = "Write placeholder third-party notices"
+        mutations = []
+
+        waiting = copy.deepcopy(self.ci)
+        waiting["jobs"]["test-linux"]["needs"] = ["changes", "notices"]
+        mutations.append(("waits", waiting, "wrong dependencies"))
+
+        downloading = copy.deepcopy(self.ci)
+        steps = downloading["jobs"]["test-linux"]["steps"]
+        steps.insert(
+            steps.index(verifier.NOTICES_PLACEHOLDER_STEP),
+            verifier.NOTICES_DOWNLOAD_STEP,
+        )
+        mutations.append(("downloads", downloading, "must not wait"))
+
+        missing = copy.deepcopy(self.ci)
+        missing["jobs"]["test-linux"]["steps"].remove(
+            verifier.NOTICES_PLACEHOLDER_STEP
+        )
+        mutations.append(("missing", missing, "exactly once"))
+
+        rewritten = copy.deepcopy(self.ci)
+        self.find_step(rewritten, "test-linux", placeholder)["run"] = (
+            "cp /etc/os-release THIRD_PARTY_NOTICES.md"
+        )
+        mutations.append(("rewritten", rewritten, "exactly once"))
+
+        shipped = copy.deepcopy(self.ci)
+        step = self.find_step(
+            shipped,
+            "test-linux",
+            "Assemble and install release archive without privileges",
+        )
+        step["run"] = step["run"].replace(
+            "README.md\n", "README.md THIRD_PARTY_NOTICES.md\n", 1
+        )
+        mutations.append(("shipped in archive", shipped, "exactly once"))
+
+        for consumer in (
+            "Linux MXC packaging contract",
+            "Build and inspect Linux native packages",
+        ):
+            late = copy.deepcopy(self.ci)
+            steps = late["jobs"]["test-linux"]["steps"]
+            steps.remove(verifier.NOTICES_PLACEHOLDER_STEP)
+            consumer_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("name") == consumer
+            )
+            steps.insert(consumer_index + 1, verifier.NOTICES_PLACEHOLDER_STEP)
+            mutations.append((f"after {consumer}", late, "before"))
+
+        for label, document, message in mutations:
+            with self.subTest(mutation=label), self.assertRaisesRegex(
+                verifier.WorkflowError, message
+            ):
+                verifier.verify_ci_workflow(document)
 
     def test_gui_workflow_only_runs_for_callers_that_generate_notices(self):
         dispatched = copy.deepcopy(self.gui)

@@ -110,6 +110,13 @@ NOTICES_DOWNLOAD_STEP = {
     "uses": DOWNLOAD_ARTIFACT_ACTION,
     "with": {"name": NOTICES_ARTIFACT},
 }
+NOTICES_PLACEHOLDER_STEP = {
+    "name": "Write placeholder third-party notices",
+    "run": (
+        'echo "Placeholder for CI packaging checks; not shipped." '
+        f"> {NOTICES_FILE}"
+    ),
+}
 NOTICES_GENERATE_STEP = {
     "name": "Generate third-party notices",
     "run": (
@@ -683,6 +690,40 @@ def require_notices_download(
             f"{label} must download the generated third-party notices "
             f"once before {consumer!r}"
         )
+
+
+def require_notices_placeholder(
+    job: dict[str, Any], consumers: tuple[str, ...], label: str
+) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise WorkflowError(f"{label} has no steps list")
+    if any(
+        isinstance(step, dict)
+        and isinstance(step.get("with"), dict)
+        and step["with"].get("name") == NOTICES_ARTIFACT
+        for step in steps
+    ):
+        raise WorkflowError(f"{label} must not wait for the generated notices")
+    placeholders = [
+        index
+        for index, step in enumerate(steps)
+        if isinstance(step, dict) and NOTICES_FILE in str(step.get("run", ""))
+    ]
+    if len(placeholders) != 1 or steps[placeholders[0]] != NOTICES_PLACEHOLDER_STEP:
+        raise WorkflowError(
+            f"{label} must write the reviewed notices placeholder exactly once"
+        )
+    for consumer in consumers:
+        indexes = [
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == consumer
+        ]
+        if len(indexes) != 1 or indexes[0] < placeholders[0]:
+            raise WorkflowError(
+                f"{label} must write the notices placeholder before {consumer!r}"
+            )
 
 
 def require_environment(
@@ -1817,10 +1858,8 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
         raise WorkflowError(
             "CI change detection must use local git history without an API token"
         )
-    require_needs(
-        require_job(workflow, "test-linux"), {"changes", "notices"}, "CI test-linux job"
-    )
     for job_name in (
+        "test-linux",
         "test-macos",
         "test-linux-netns-helper",
         "test-windows",
@@ -1855,11 +1894,17 @@ done
 """,
     )
     linux = require_job(workflow, "test-linux")
-    require_notices_download(linux, "Linux MXC packaging contract", "CI test-linux job")
+    require_notices_placeholder(
+        linux,
+        ("Linux MXC packaging contract", "Build and inspect Linux native packages"),
+        "CI test-linux job",
+    )
+    archive_assembly = require_step(
+        linux, "Assemble and install release archive without privileges"
+    )
     require_command_line(
-        require_step(linux, "Assemble and install release archive without privileges"),
-        "scripts/package_unix_archive.sh linux-x86_64 target/release README.md "
-        f"{NOTICES_FILE}",
+        archive_assembly,
+        "scripts/package_unix_archive.sh linux-x86_64 target/release README.md",
         "CI release archive assembly",
     )
     sandbox_dependencies = require_step(linux, "Install Linux sandbox dependencies")

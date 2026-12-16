@@ -219,7 +219,8 @@ bash scripts/test_security_tier0.sh
   `python3 scripts/generate_third_party_notices.py --write`. It needs network
   access and the same trusted `bwrap`, and writes `THIRD_PARTY_NOTICES.md`,
   which is not committed. `bash scripts/check_linux_mxc_packaging.sh` and
-  `cargo deb` need that file. A crate without reviewed license text fails
+  `cargo deb` need that file, but, as in the Linux CI job, a placeholder is
+  enough for them. A crate without reviewed license text fails
   generation; add it to `UPSTREAM_OVERRIDES` in the generator.
 - Policies, the launch path, or a Linux backend: after
   `cargo build --locked --release`, run

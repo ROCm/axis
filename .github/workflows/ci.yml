@@ -162,7 +162,7 @@ jobs:
 
   test-linux:
     name: Test (Linux)
-    needs: [changes, notices]
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -173,9 +173,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: third-party-notices
 
       - name: Install Linux sandbox dependencies
         timeout-minutes: 5
@@ -234,13 +231,18 @@ jobs:
           ./target/release/axis policy validate policies/coding-agent.yaml
           ./target/release/axis policy validate policies/gpu-agent.yaml
 
+      # The packaging checks below need the file; the notices job verifies the
+      # real one, so this job does not wait for it.
+      - name: Write placeholder third-party notices
+        run: echo "Placeholder for CI packaging checks; not shipped." > THIRD_PARTY_NOTICES.md
+
       - name: Linux MXC packaging contract
         run: bash scripts/check_linux_mxc_packaging.sh
 
       - name: Assemble and install release archive without privileges
         run: |
           set -euo pipefail
-          scripts/package_unix_archive.sh linux-x86_64 target/release README.md THIRD_PARTY_NOTICES.md
+          scripts/package_unix_archive.sh linux-x86_64 target/release README.md
           (cd dist && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256)
           install_root="$RUNNER_TEMP/axis-install"
           AXIS_INSTALL_ARCHIVE="$PWD/dist/axis-linux-x86_64.tar.gz" \
