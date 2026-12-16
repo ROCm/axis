@@ -109,18 +109,86 @@ WEBVIEW_TARGETS = {
     "net8.0-windows7.0/win-x64",
 }
 
-# These crates declare MIT but omit the workspace-level LICENSE from their
-# published archives. Each replacement is tied to the release's source commit.
+# These crates omit the workspace-level license from their published archives.
+# Each replacement is tied to the release's source commit (.cargo_vcs_info.json),
+# except convert_case 0.4.0, published a week before its repository added the
+# LICENSE: that one is tied to the commit that added it. objc2 publishes no
+# license text, only the LICENSE.md statement of which licenses apply.
 UPSTREAM_OVERRIDES = {
-    ("jsonschema", "0.26.2"): (
-        "https://raw.githubusercontent.com/Stranger6667/jsonschema/"
-        "b8eef873017a4ce84eb3281965ce7a2791f95e51/LICENSE",
-        "0f614c290631feb320f6c0d54c72fc0f85b17ca6d6dc0b5a3383ea7de3e9dc69",
+    ("convert_case", "0.4.0"): (
+        "https://raw.githubusercontent.com/rutrum/convert-case/"
+        "f72ca63c9d579fbab22e361c76e39d31d1e86a2e/LICENSE",
+        "797087750c4103075e96bb7a60202a040812f8679ae2f7263148a1cc0b298d28",
     ),
-    ("referencing", "0.26.2"): (
+    ("flatbuffers", "25.12.19"): (
+        "https://raw.githubusercontent.com/google/flatbuffers/"
+        "7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    ),
+    ("jsonschema-regex", "0.60.2"): (
         "https://raw.githubusercontent.com/Stranger6667/jsonschema/"
-        "b8eef873017a4ce84eb3281965ce7a2791f95e51/LICENSE",
-        "0f614c290631feb320f6c0d54c72fc0f85b17ca6d6dc0b5a3383ea7de3e9dc69",
+        "0b657fa991c9333908e8c51e8a582d602aac5391/LICENSE",
+        "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+    ),
+    ("jsonschema-value", "0.60.2"): (
+        "https://raw.githubusercontent.com/Stranger6667/jsonschema/"
+        "0b657fa991c9333908e8c51e8a582d602aac5391/LICENSE",
+        "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+    ),
+    ("msvc_spectre_libs", "0.2.3"): (
+        "https://raw.githubusercontent.com/microsoft/oxidizer/"
+        "f81226aa8a58dbfe3f6b87b2aedb3250ac53b047/LICENSE",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    ),
+    ("msvc_spectre_libs_build", "0.1.3"): (
+        "https://raw.githubusercontent.com/microsoft/oxidizer/"
+        "f81226aa8a58dbfe3f6b87b2aedb3250ac53b047/LICENSE",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    ),
+    ("objc2-core-foundation", "0.3.2"): (
+        "https://raw.githubusercontent.com/madsmtm/objc2/"
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+        "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+    ),
+    ("objc2-core-services", "0.3.2"): (
+        "https://raw.githubusercontent.com/madsmtm/objc2/"
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+        "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+    ),
+    ("ohno", "0.5.4"): (
+        "https://raw.githubusercontent.com/microsoft/oxidizer/"
+        "f81226aa8a58dbfe3f6b87b2aedb3250ac53b047/LICENSE",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    ),
+    ("ohno_macros", "0.5.4"): (
+        "https://raw.githubusercontent.com/microsoft/oxidizer/"
+        "f81226aa8a58dbfe3f6b87b2aedb3250ac53b047/LICENSE",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    ),
+    ("ohno_macros_impl", "0.5.4"): (
+        "https://raw.githubusercontent.com/microsoft/oxidizer/"
+        "f81226aa8a58dbfe3f6b87b2aedb3250ac53b047/LICENSE",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    ),
+    ("verus_builtin", "0.0.0-2026-09-06-0133"): (
+        "https://raw.githubusercontent.com/verus-lang/verus/"
+        "53ec5c4b0770df8ba5526adb823929fb85eb0c4b/LICENSE",
+        "ab78fc657425500bc64f617e36bb6819c6b0d039c573642f603dd594b12fe0d3",
+    ),
+    ("verus_builtin_macros", "0.0.0-2026-09-06-0133"): (
+        "https://raw.githubusercontent.com/verus-lang/verus/"
+        "53ec5c4b0770df8ba5526adb823929fb85eb0c4b/LICENSE",
+        "ab78fc657425500bc64f617e36bb6819c6b0d039c573642f603dd594b12fe0d3",
+    ),
+    ("verus_state_machines_macros", "0.0.0-2026-09-06-0133"): (
+        "https://raw.githubusercontent.com/verus-lang/verus/"
+        "53ec5c4b0770df8ba5526adb823929fb85eb0c4b/LICENSE",
+        "ab78fc657425500bc64f617e36bb6819c6b0d039c573642f603dd594b12fe0d3",
+    ),
+    ("vstd", "0.0.0-2026-09-06-0133"): (
+        "https://raw.githubusercontent.com/verus-lang/verus/"
+        "53ec5c4b0770df8ba5526adb823929fb85eb0c4b/LICENSE",
+        "ab78fc657425500bc64f617e36bb6819c6b0d039c573642f603dd594b12fe0d3",
     ),
     ("uuid-simd", "0.8.0"): (
         "https://raw.githubusercontent.com/Nugine/simd/"
