@@ -22,7 +22,11 @@ import yaml
 ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 PATHS_FILTER_ACTION = "dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d"
-NODE_ACTION = "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1"
+NODE_ACTION = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+DOWNLOAD_ARTIFACT_ACTION = (
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+)
 RUST_ACTION = "dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30"
 GO_ACTION = "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
 PYTHON_ACTION = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
@@ -86,6 +90,7 @@ RELEASE_SUPERVISOR_RESTORE_STEP = {
 COMMON_RELEASE_ENVIRONMENT = {
     "SOURCE_DATE_EPOCH": "315532800",
     "RUST_TOOLCHAIN": "1.95.0",
+    "NODE_VERSION": "22.23.1",
     "MXC_REPOSITORY": "https://github.com/microsoft/mxc",
     "MXC_REF": "7bf210247986cb73b1b314df60c2f1109c479c0b",
     "MXC_WINDOWS_REF": "fda29ac63bc306b7f97f3b86b4b63d44f7f40cf2",
@@ -98,9 +103,72 @@ MXC_BUILD_COMMAND = (
     'cargo build --release --manifest-path "$mxc_dir/src/Cargo.toml" '
     "-p lxc --no-default-features --locked"
 )
+NOTICES_ARTIFACT = "third-party-notices"
+NOTICES_FILE = "THIRD_PARTY_NOTICES.md"
+NOTICES_JOB_NAME = "Generate third-party notices"
+NOTICES_DOWNLOAD_STEP = {
+    "uses": DOWNLOAD_ARTIFACT_ACTION,
+    "with": {"name": NOTICES_ARTIFACT},
+}
+NOTICES_PLACEHOLDER_STEP = {
+    "name": "Write placeholder third-party notices",
+    "run": (
+        'echo "Placeholder for CI packaging checks; not shipped." '
+        f"> {NOTICES_FILE}"
+    ),
+}
+NOTICES_GENERATE_STEP = {
+    "name": "Generate third-party notices",
+    "run": (
+        "python3 scripts/generate_third_party_notices.py --write "
+        '--expected-mxc-ref "$MXC_REF"'
+    ),
+}
+NOTICES_GENERATE_ARGV = [
+    "python3",
+    "scripts/generate_third_party_notices.py",
+    "--write",
+    "--expected-mxc-ref",
+    "$MXC_REF",
+]
+# The same job generates the notices in CI, nightly and release, so a pull
+# request proves what a release will ship.
+NOTICES_JOB_STEPS = [
+    {"uses": CHECKOUT_ACTION, "with": {"persist-credentials": False}},
+    RELEASE_SUPERVISOR_SETUP_STEP,
+    {
+        "name": "Install Rust toolchain",
+        "run": (
+            'rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal\n'
+            'rustup default "$RUST_TOOLCHAIN"\n'
+        ),
+    },
+    {
+        "uses": NODE_ACTION,
+        "with": {
+            "node-version": "${{ env.NODE_VERSION }}",
+            "package-manager-cache": False,
+        },
+    },
+    {
+        "name": "Install GUI frontend dependencies",
+        "run": "npm ci --ignore-scripts --prefix gui/shared",
+    },
+    NOTICES_GENERATE_STEP,
+    {
+        "uses": UPLOAD_ARTIFACT_ACTION,
+        "with": {
+            "name": NOTICES_ARTIFACT,
+            "path": NOTICES_FILE,
+            "if-no-files-found": "error",
+        },
+    },
+    RELEASE_SUPERVISOR_RESTORE_STEP,
+]
 RELEASE_JOBS = {
     "identity",
     "gate",
+    "notices",
     "gui",
     "build",
     "package-linux",
@@ -112,6 +180,7 @@ RELEASE_JOBS = {
 NIGHTLY_JOBS = {
     "source",
     "gate",
+    "notices",
     "gui",
     "build",
     "sbom",
@@ -124,9 +193,10 @@ GUI_JOBS = {"build-frontend", "build-macos", "build-linux", "build-windows"}
 EXACT_RELEASE_JOB_DIGESTS = {
     "identity": "6a0829b6d0fca5d53cbc17051cb8e095cec10af735aa5fe7ecfc5b4087ba063a",
     "gate": "6c2c7b11eefc3f57f2e94c391ad7bbba235c46cc3944ad06fec7a9f245fa41ad",
-    "gui": "385abeea4a0aac4cb93b8fc4f50c08bdf89d6949b9a217c2c000efa04bc3eaeb",
-    "build": "f66f409fc284f8afae8f0c59cf72aff6c6573ec5131dfa8157ba7b902c97dfdd",
-    "package-linux": "1a0bfafe4f5fb9779bc36779de977a30c4c60eb0b09d41eaf13e7faefd601ce2",
+    "notices": "19e92a1af2ef537433ffc0d9b472652782445e352796358f43ae9d66434195cf",
+    "gui": "538ae5c66731efd50d0faaf03fcc002ca6429a61f39391dcada3796b8ac83691",
+    "build": "b3a9fb922ebee3896276ca72019615a1a58be5c041f6c380ab7b85363a110567",
+    "package-linux": "681d6737116a1804b01e4e4cfbaf8f2aa785deaeb8e52f8def49065a8ae7dc31",
     "sbom": "7a4caceb966b79273f3a141c3d12d72b28b3faaecaa08c95b29526a47832349b",
     "checksums": "8aef7e87b1e9d9ff6b748ba58839f9ca22d590ac409796d1c9f49bb364817f31",
     "attest": "424f8ee17b426ffa78ff81753a7197e9430c0376e500859bab504610efec75df",
@@ -135,8 +205,9 @@ EXACT_RELEASE_JOB_DIGESTS = {
 EXACT_NIGHTLY_JOB_DIGESTS = {
     "source": "396c0c9226914fc2d6d77d0abc0962b816b24fdb585f970ecd485b1d536e8443",
     "gate": "ccc3041871c557de8f4d4dda8f22e76b93948bd6f2aec6d7d623a4637292fc12",
-    "gui": "d2e806ebd8d87b3d84ea52d7d7b8f171117bc344abfd76e0e77c7f46e1e2e740",
-    "build": "d691156decbb39786b35cddbb05e7c15f01ef8240846b24caff64fe61f825c76",
+    "notices": "72fddf2b8b31b9f56818e5a161d20013aea68e5acebc18494e917c78f3ed3ce8",
+    "gui": "55cdb18a38dcf14d06a0c6ad5805a9af787e7ebc5e11728daef6a86f340ceb16",
+    "build": "ae077a1cfc56d1ccfd5c0829ae833d7769acdfe442efb3f891a3b69749d8e909",
     "sbom": "492b0ff644bd4799fc2d800c4bd339dcc0e6ae5334d905fbd14db6df17eac7e5",
     "checksums": "64725c08f53d0ac1735cfdb9f1a06bb9c37dabf0eaf81e887c088d936e19966b",
     "attest": "fed8a25042f0ce175b25f9272b90a2e11dd41d23f4e73d9d2b369b6a03f10a12",
@@ -144,15 +215,16 @@ EXACT_NIGHTLY_JOB_DIGESTS = {
 }
 EXACT_GUI_JOB_DIGESTS = {
     "build-frontend": "8f6b449c0c21ac8758466995dfb9c9441e81f69f3856aa4d44fa1eddb7e409af",
-    "build-macos": "42b502564e90766e630b44e636c0ca6a642f829350cb36662974a0f36b54ff84",
-    "build-linux": "b5eb75e1c4ccf018fa5ace1366f135877082a3055642bfc04fadf85faeb9edba",
-    "build-windows": "cc46c03694d346721c80a3c4fbc7e2f2f9a5352cb8c79739132c4127fa4372ec",
+    "build-macos": "4fd31ce275bbe5da7b36681affc8980fc4357ac52f74cdfa8bd0300a61204d0a",
+    "build-linux": "3200e385c91e5e044f1ad9460b4f633af4c00e57526861f3da616ffee04fa56c",
+    "build-windows": "a2a1d5e42763b1274c0a5732db1363a7e35a3f245306f68a07e50c62a11a539b",
 }
 CI_JOBS = {
     "format",
     "gui-release-validation",
     "clippy",
     "changes",
+    "notices",
     "test-linux",
     "test-macos",
     "test-linux-netns-helper",
@@ -579,6 +651,81 @@ def require_release_process_supervisor(job: dict[str, Any], label: str) -> None:
         raise WorkflowError(f"{label} has an invalid process supervisor restoration")
 
 
+def verify_notices_job(
+    workflow: dict[str, Any], needs: set[str], label: str
+) -> None:
+    job = require_job(workflow, "notices")
+    allowed = {"name", "needs", "runs-on", "timeout-minutes", "steps"}
+    if not set(job) <= allowed:
+        raise WorkflowError(
+            f"{label} has unreviewed fields: {sorted(set(job) - allowed)}"
+        )
+    require_job_name(job, NOTICES_JOB_NAME, label)
+    require_unconditional_job(job, label)
+    require_needs(job, needs, label)
+    require_job_runtime(job, "ubuntu-24.04", 20, label)
+    require_release_process_supervisor(job, label)
+    require_exact_command_step(
+        job, NOTICES_GENERATE_STEP, NOTICES_GENERATE_ARGV, f"{label} generation"
+    )
+    require_exact_job_steps(job, NOTICES_JOB_STEPS, label)
+
+
+def require_notices_download(
+    job: dict[str, Any], consumer: str, label: str
+) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise WorkflowError(f"{label} has no steps list")
+    downloads = [
+        index for index, step in enumerate(steps) if step == NOTICES_DOWNLOAD_STEP
+    ]
+    consumers = [
+        index
+        for index, step in enumerate(steps)
+        if isinstance(step, dict) and step.get("name") == consumer
+    ]
+    if len(downloads) != 1 or len(consumers) != 1 or downloads[0] > consumers[0]:
+        raise WorkflowError(
+            f"{label} must download the generated third-party notices "
+            f"once before {consumer!r}"
+        )
+
+
+def require_notices_placeholder(
+    job: dict[str, Any], consumers: tuple[str, ...], label: str
+) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise WorkflowError(f"{label} has no steps list")
+    if any(
+        isinstance(step, dict)
+        and isinstance(step.get("with"), dict)
+        and step["with"].get("name") == NOTICES_ARTIFACT
+        for step in steps
+    ):
+        raise WorkflowError(f"{label} must not wait for the generated notices")
+    placeholders = [
+        index
+        for index, step in enumerate(steps)
+        if isinstance(step, dict) and NOTICES_FILE in str(step.get("run", ""))
+    ]
+    if len(placeholders) != 1 or steps[placeholders[0]] != NOTICES_PLACEHOLDER_STEP:
+        raise WorkflowError(
+            f"{label} must write the reviewed notices placeholder exactly once"
+        )
+    for consumer in consumers:
+        indexes = [
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == consumer
+        ]
+        if len(indexes) != 1 or indexes[0] < placeholders[0]:
+            raise WorkflowError(
+                f"{label} must write the notices placeholder before {consumer!r}"
+            )
+
+
 def require_environment(
     workflow: dict[str, Any], expected: dict[str, str], label: str
 ) -> None:
@@ -888,16 +1035,19 @@ def verify_common_release_build(workflow: dict[str, Any], *, nightly: bool) -> N
     require_environment(workflow, COMMON_RELEASE_ENVIRONMENT, "publication workflow")
     source_job = "source" if nightly else "identity"
 
+    verify_notices_job(workflow, {source_job, "gate"}, "notices job")
+
     gui = require_job(workflow, "gui")
     require_unconditional_job(gui, "GUI job")
-    require_needs(gui, {source_job, "gate"}, "GUI job")
+    require_needs(gui, {source_job, "gate", "notices"}, "GUI job")
     require_permissions(gui, {"contents": "read"}, "GUI job")
     if gui.get("uses") != GUI_WORKFLOW or "if" in gui:
         raise WorkflowError("GUI job must unconditionally call the reviewed workflow")
 
     build = require_job(workflow, "build")
     require_unconditional_job(build, "build job")
-    require_needs(build, {source_job, "gate"}, "build job")
+    require_needs(build, {source_job, "gate", "notices"}, "build job")
+    require_notices_download(build, "Package (Unix)", "build job")
     mxc_step = require_step(
         build,
         "Build MXC Linux executor",
@@ -941,6 +1091,8 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
     if not nightly:
         package_run += " README.md"
         package_argv.append("README.md")
+    package_run += f" {NOTICES_FILE}"
+    package_argv.append(NOTICES_FILE)
     require_exact_command_step(
         build,
         {
@@ -960,6 +1112,7 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
     )
     if not nightly:
         windows_package_run += " README.md"
+    windows_package_run += f" {NOTICES_FILE}"
     windows_package_step = require_step(
         build, "Package (Windows)", condition="runner.os == 'Windows'"
     )
@@ -980,9 +1133,20 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
         else "Verify Windows release archive"
     )
     unix_step = require_step(build, unix_name, condition="runner.os != 'Windows'")
-    require_command_line(
+    require_command_sequence(
         unix_step,
-        'python3 scripts/verify_release_archive.py "$archive" "$archive_root" "${required[@]}"',
+        [
+            (
+                "required+=(--require REPRODUCIBILITY.json "
+                f"--require {NOTICES_FILE})",
+                (),
+            ),
+            (
+                'python3 scripts/verify_release_archive.py "$archive" '
+                '"$archive_root" "${required[@]}"',
+                (),
+            ),
+        ],
         f"{unix_name} step",
     )
     require_exact_command_step(
@@ -998,7 +1162,8 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
                 "--require axis.exe --require axisd.exe "
                 "--require wxc-exec.exe "
                 "--require axis-ssh-proxy.exe "
-                "--require REPRODUCIBILITY.json"
+                "--require REPRODUCIBILITY.json "
+                f"--require {NOTICES_FILE}"
             ),
         },
         [
@@ -1016,6 +1181,8 @@ Copy-Item (Join-Path $mxcDir "src\\target\\${{ matrix.target }}\\release\\wxc-ex
             "axis-ssh-proxy.exe",
             "--require",
             "REPRODUCIBILITY.json",
+            "--require",
+            NOTICES_FILE,
         ],
         f"{windows_name} step",
     )
@@ -1171,8 +1338,9 @@ def verify_release_workflow(workflow: dict[str, Any]) -> None:
     )
 
     package = require_job(workflow, "package-linux")
-    require_needs(package, {"build"}, "Linux package job")
+    require_needs(package, {"build", "notices"}, "Linux package job")
     require_release_process_supervisor(package, "Linux package job")
+    require_notices_download(package, "Build .deb", "Linux package job")
     package_mxc_step = require_step(package, "Build MXC Linux executor")
     require_command_line(package_mxc_step, MXC_BUILD_COMMAND, "package MXC build step")
     require_command_line(
@@ -1493,9 +1661,18 @@ def verify_gui_workflow(workflow: dict[str, Any]) -> None:
     require_exact_jobs(workflow, GUI_JOBS, "GUI workflow")
     require_exact_shell_topology(workflow, REVIEWED_SHELLS["gui"], "GUI workflow")
     require_permissions(workflow, {"contents": "read"}, "GUI workflow")
+    require_environment(
+        workflow,
+        {
+            name: COMMON_RELEASE_ENVIRONMENT[name]
+            for name in ("RUST_TOOLCHAIN", "NODE_VERSION")
+        },
+        "GUI workflow",
+    )
     triggers = require_mapping(workflow.get("on"), "GUI workflow triggers")
-    if "workflow_call" not in triggers:
-        raise WorkflowError("GUI workflow is not reusable through workflow_call")
+    # Only a caller that generated the third-party notices can run it.
+    if triggers != {"workflow_call": None}:
+        raise WorkflowError("GUI workflow must be triggered only through workflow_call")
     for job_name in ("build-frontend", "build-macos", "build-linux", "build-windows"):
         require_unconditional_job(
             require_job(workflow, job_name), f"GUI {job_name} job"
@@ -1514,6 +1691,8 @@ def verify_gui_workflow(workflow: dict[str, Any]) -> None:
             "RUNTIME_DEPENDENCIES.json",
             "--require",
             "REPRODUCIBILITY.json",
+            "--require",
+            NOTICES_FILE,
         ],
         "build-linux": [
             "python3",
@@ -1528,6 +1707,8 @@ def verify_gui_workflow(workflow: dict[str, Any]) -> None:
             "RUNTIME_DEPENDENCIES.json",
             "--require",
             "REPRODUCIBILITY.json",
+            "--require",
+            NOTICES_FILE,
         ],
         "build-windows": [
             "python",
@@ -1542,15 +1723,24 @@ def verify_gui_workflow(workflow: dict[str, Any]) -> None:
             "RUNTIME_DEPENDENCIES.json",
             "--require",
             "REPRODUCIBILITY.json",
+            "--require",
+            NOTICES_FILE,
         ],
+    }
+    notices_copies = {
+        "build-macos": f"cp LICENSE {NOTICES_FILE} release/axis-desktop-macos-aarch64/",
+        "build-linux": f"cp LICENSE {NOTICES_FILE} release/axis-desktop-linux-x86_64/",
     }
     for job_name, step_name in (
         ("build-macos", "Package deterministic macOS archive"),
         ("build-linux", "Package deterministic Linux archive"),
         ("build-windows", "Package deterministic Windows archive"),
     ):
-        step = require_step(require_job(workflow, job_name), step_name)
+        job = require_job(workflow, job_name)
+        step = require_step(job, step_name)
+        require_notices_download(job, step_name, f"GUI {job_name} job")
         if job_name != "build-windows":
+            require_command_line(step, notices_copies[job_name], step_name)
             require_argv_line(step, archive_commands[job_name], step_name)
     linux_rebuild = require_step(
         require_job(workflow, "build-linux"),
@@ -1588,6 +1778,7 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
         "gui-release-validation": "GUI release validation",
         "clippy": "Clippy",
         "changes": "Detect changes",
+        "notices": NOTICES_JOB_NAME,
         "test-linux": "Test (Linux)",
         "test-macos": "Test (macOS native)",
         "test-linux-netns-helper": "Test Linux netns helper",
@@ -1602,6 +1793,7 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
             5,
             {"contents": "read", "pull-requests": "read"},
         ),
+        "notices": ("ubuntu-24.04", 20, None),
         "test-linux": ("ubuntu-24.04", 60, None),
         "test-macos": ("macos-15", 45, None),
         "test-linux-netns-helper": ("ubuntu-24.04", 30, None),
@@ -1624,11 +1816,11 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
             reject_step_bypasses(job, f"CI {job_name} job")
 
     gui = require_job(workflow, "gui-release-validation")
-    require_needs(gui, {"changes"}, "CI GUI validation job")
+    require_needs(gui, {"changes", "notices"}, "CI GUI validation job")
     require_permissions(gui, {"contents": "read"}, "CI GUI validation job")
     if gui != {
         "name": "GUI release validation",
-        "needs": "changes",
+        "needs": ["changes", "notices"],
         "uses": GUI_WORKFLOW,
         "permissions": {"contents": "read"},
     }:
@@ -1639,6 +1831,7 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
         "changes",
     ):
         require_needs(require_job(workflow, job_name), set(), f"CI {job_name} job")
+    verify_notices_job(workflow, set(), "CI notices job")
     changes = require_job(workflow, "changes")
     expected_changes_checkout = {
         "uses": CHECKOUT_ACTION,
@@ -1686,6 +1879,7 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
             "GUI_RESULT": "${{ needs.gui-release-validation.result }}",
             "CLIPPY_RESULT": "${{ needs.clippy.result }}",
             "CHANGES_RESULT": "${{ needs.changes.result }}",
+            "NOTICES_RESULT": "${{ needs.notices.result }}",
             "LINUX_RESULT": "${{ needs.test-linux.result }}",
             "MACOS_RESULT": "${{ needs.test-macos.result }}",
             "NETNS_RESULT": "${{ needs.test-linux-netns-helper.result }}",
@@ -1693,13 +1887,26 @@ def verify_ci_workflow(workflow: dict[str, Any]) -> None:
         },
         """set -euo pipefail
 for result in "$FORMAT_RESULT" "$GUI_RESULT" "$CLIPPY_RESULT" \\
-  "$CHANGES_RESULT" "$LINUX_RESULT" "$MACOS_RESULT" \\
-  "$NETNS_RESULT" "$WINDOWS_RESULT"; do
+  "$CHANGES_RESULT" "$NOTICES_RESULT" "$LINUX_RESULT" \\
+  "$MACOS_RESULT" "$NETNS_RESULT" "$WINDOWS_RESULT"; do
   test "$result" = success
 done
 """,
     )
     linux = require_job(workflow, "test-linux")
+    require_notices_placeholder(
+        linux,
+        ("Linux MXC packaging contract", "Build and inspect Linux native packages"),
+        "CI test-linux job",
+    )
+    archive_assembly = require_step(
+        linux, "Assemble and install release archive without privileges"
+    )
+    require_command_line(
+        archive_assembly,
+        "scripts/package_unix_archive.sh linux-x86_64 target/release README.md",
+        "CI release archive assembly",
+    )
     sandbox_dependencies = require_step(linux, "Install Linux sandbox dependencies")
     require_command_line(
         sandbox_dependencies,

@@ -214,6 +214,14 @@ bash scripts/test_security_tier0.sh
   tests also need a trusted `bwrap` (`trusted_bwrap_path` in
   `scripts/bounded_subprocess.py` defines it) and unprivileged user namespaces
   (see the AppArmor note in [README.md](README.md)); they fail without them.
+- Third-party dependencies, `scripts/generate_third_party_notices.py`, or Linux
+  packaging: run `npm ci` in `gui/shared`, then
+  `python3 scripts/generate_third_party_notices.py --write`. It needs network
+  access and the same trusted `bwrap`, and writes `THIRD_PARTY_NOTICES.md`,
+  which is not committed. `bash scripts/check_linux_mxc_packaging.sh` and
+  `cargo deb` need that file, but, as in the Linux CI job, a placeholder is
+  enough for them. A crate without reviewed license text fails
+  generation; add it to `UPSTREAM_OVERRIDES` in the generator.
 - Policies, the launch path, or a Linux backend: after
   `cargo build --locked --release`, run
   `target/release/axis policy validate <policy.yaml>` for each changed policy
@@ -266,6 +274,10 @@ Every PR automatically runs the following checks:
    the Linux, macOS and Windows test jobs, e2e tests, and policy validation.
 3. **Security checks** — dependency audit and review, secret scan, CodeQL, and
    GitHub Actions security.
+4. **Third-party notices** — generates the `THIRD_PARTY_NOTICES.md` that
+   release archives and Linux packages ship, so a dependency without reviewed
+   license text fails the PR. It runs on every change because the publication
+   gate and the release workflows require every `ci.yml` job to succeed.
 
 `CI publication gate` and `Security publication gate` aggregate these jobs and
 are required status checks on `main`, so a PR cannot merge while any of them

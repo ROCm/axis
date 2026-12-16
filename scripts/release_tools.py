@@ -47,6 +47,7 @@ REQUIRED_WORKFLOW_JOB_NAMES = {
         "GUI release validation / Build Windows desktop",
         "Clippy",
         "Detect changes",
+        "Generate third-party notices",
         "Test (Linux)",
         "Test (macOS native)",
         "Test Linux netns helper",

@@ -266,6 +266,8 @@ for policy in minimal coding-agent gpu-agent; do
     assert_contains "$REPO_ROOT/crates/axis-daemon/Cargo.toml" "dest = \"/etc/axis/policies/$policy.yaml\""
 done
 assert_contains "$REPO_ROOT/crates/axis-daemon/Cargo.toml" 'usr/share/doc/axis/LICENSE'
+assert_contains "$REPO_ROOT/crates/axis-daemon/Cargo.toml" '["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/axis/", "644"]'
+assert_contains "$REPO_ROOT/crates/axis-daemon/Cargo.toml" 'dest = "/usr/share/doc/axis/THIRD_PARTY_NOTICES.md"'
 # MXC Bubblewrap allow and proxy modes need slirp4netns and the iptables tools.
 # They are recommended rather than required; the pre-launch check rejects those
 # policies when the tools are missing.
@@ -297,6 +299,8 @@ assert_contains "$CI_WORKFLOW" "timeout-minutes: 30"
 assert_contains "$CI_WORKFLOW" "Acquire::Retries=3"
 assert_contains "$REPO_ROOT/e2e/linux/test_netns_helper_launch.sh" "cargo build --locked --release -p axis-cli -p axis-sandbox --bins"
 
+[ -f "$REPO_ROOT/THIRD_PARTY_NOTICES.md" ] ||
+    fail "THIRD_PARTY_NOTICES.md is missing; run python3 scripts/generate_third_party_notices.py --write"
 PACKAGE_ROOT="$TMP_ROOT/package-root"
 for entry in \
     "0644 etc/axis/policies/coding-agent.yaml" \
@@ -307,7 +311,8 @@ for entry in \
     "0755 usr/bin/axisd" \
     "0755 usr/bin/lxc-exec" \
     "0755 usr/libexec/axis/axis-seccomp-launcher" \
-    "0644 usr/share/doc/axis/LICENSE"; do
+    "0644 usr/share/doc/axis/LICENSE" \
+    "0644 usr/share/doc/axis/THIRD_PARTY_NOTICES.md"; do
     mode="${entry%% *}"
     relative="${entry#* }"
     mkdir -p "$PACKAGE_ROOT/$(dirname "$relative")"
@@ -316,6 +321,8 @@ for entry in \
 done
 find "$PACKAGE_ROOT" -type d -exec chmod 0755 {} +
 cp "$REPO_ROOT/LICENSE" "$PACKAGE_ROOT/usr/share/doc/axis/LICENSE"
+cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" \
+    "$PACKAGE_ROOT/usr/share/doc/axis/THIRD_PARTY_NOTICES.md"
 
 if command -v dpkg-deb >/dev/null; then
     DEB_FIXTURE_ROOT="$TMP_ROOT/deb-fixture"
@@ -379,6 +386,15 @@ fi
 assert_contains "$TMP_ROOT/package-license.log" \
     "LICENSE differs from the repository source"
 cp "$REPO_ROOT/LICENSE" "$PACKAGE_ROOT/usr/share/doc/axis/LICENSE"
+printf '%s\n' tampered >>"$PACKAGE_ROOT/usr/share/doc/axis/THIRD_PARTY_NOTICES.md"
+if "$REPO_ROOT/scripts/verify_linux_package_manifest.sh" root "$PACKAGE_ROOT" \
+    >"$TMP_ROOT/package-notices.log" 2>&1; then
+    fail "package manifest verifier accepted tampered third-party notices"
+fi
+assert_contains "$TMP_ROOT/package-notices.log" \
+    "THIRD_PARTY_NOTICES.md differs from the repository source"
+cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" \
+    "$PACKAGE_ROOT/usr/share/doc/axis/THIRD_PARTY_NOTICES.md"
 
 assert_contains "$REPO_ROOT/crates/axis-sandbox/src/linux/mxc.rs" 'const MXC_EXECUTOR_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];'
 assert_contains "$REPO_ROOT/crates/axis-sandbox/src/linux/mxc.rs" 'dir.join(AXIS_SECCOMP_LAUNCHER_NAME)'
