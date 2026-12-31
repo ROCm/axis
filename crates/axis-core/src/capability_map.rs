@@ -1547,8 +1547,8 @@ mod tests {
         plan_backend_policy,
     };
     use crate::policy::{
-        FilesystemPolicy, GpuPolicy, InferencePolicy, NetworkMode, NetworkPolicy, Policy,
-        ProcessPolicy, SshPolicy,
+        AmdPolicy, ApexMemoryPolicy, FilesystemPolicy, GpuPolicy, InferencePolicy, NetworkMode,
+        NetworkPolicy, Policy, ProcessPolicy, SshPolicy,
     };
 
     #[test]
@@ -1605,6 +1605,75 @@ mod tests {
                 "{}: {error}",
                 backend.name
             );
+        }
+    }
+
+    #[test]
+    fn no_backend_accepts_unenforced_amd_controls() {
+        let amd = AmdPolicy {
+            gpu_passthrough: true,
+            npu_policy_offload: false,
+            apex_memory_policy: None,
+        };
+        let memory = |allow_overcommit, max_vram_mb| AmdPolicy {
+            apex_memory_policy: Some(ApexMemoryPolicy {
+                allow_overcommit,
+                max_vram_mb,
+            }),
+            ..amd.clone()
+        };
+        let cases = [
+            (None, amd.clone()),
+            (
+                Some("amd.npu_policy_offload: true"),
+                AmdPolicy {
+                    npu_policy_offload: true,
+                    ..amd.clone()
+                },
+            ),
+            (
+                Some("amd.apex_memory_policy.allow_overcommit"),
+                memory(Some(false), None),
+            ),
+            (
+                Some("amd.apex_memory_policy.max_vram_mb"),
+                memory(None, Some(0)),
+            ),
+        ];
+
+        let backends = all_backend_capability_maps();
+        assert!(!backends.is_empty());
+        for backend in backends {
+            let mut runtime = RuntimeProbeSnapshot::new();
+            for dependency in &backend.host_dependencies {
+                runtime = runtime.with_dependency(&dependency.name, DependencyState::Present);
+            }
+            for (rejected, amd) in &cases {
+                let mut policy = policy(NetworkMode::Block);
+                policy.amd = Some(amd.clone());
+                let plan = plan_backend_policy(&policy, &backend, &runtime, &PlannerOptions::new());
+
+                let requested = plan
+                    .decisions
+                    .iter()
+                    .filter(|decision| decision.surface == PolicySurface::Gpu)
+                    .collect::<Vec<_>>();
+                let Some(control) = rejected else {
+                    assert!(requested.is_empty(), "{}: {requested:?}", backend.name);
+                    continue;
+                };
+                assert!(
+                    matches!(plan.outcome, BackendPlanOutcome::Unsupported { .. }),
+                    "{} {control}: {:?}",
+                    backend.name,
+                    plan.outcome
+                );
+                assert!(!plan.spawn_allowed());
+                assert_eq!(requested.len(), 1, "{}: {requested:?}", backend.name);
+                assert_eq!(requested[0].requirement, *control);
+                let error = plan.pre_spawn_error().unwrap();
+                assert!(error.contains(control), "{}: {error}", backend.name);
+            }
         }
     }
 
