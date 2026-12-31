@@ -211,6 +211,7 @@ On macOS, AXIS uses Apple's [Seatbelt](https://developer.apple.com/documentation
 - **Network** — proxy mode allows outbound loopback only to the AXIS proxy port; other connections, including other local services and loopback listeners in the sandbox, are denied
 - **Security** — blocks writes to system paths, signals to processes outside the sandbox, and `system-privilege`
 - **System services** — optional `process.restrict_system_services: true` replaces blanket Mach and sysctl access with an allowlist; other backends refuse the setting. It does not hide other processes (see [macOS system service allowlist](docs/macos-system-services.md))
+- **No syscall filter** — macOS has no equivalent of Linux seccomp, so a policy that sets `process.blocked_syscalls` is refused before launch. The bundled `coding-agent` and `agents/openclaw` policies set it, so they run on Linux only
 
 No admin or root required. Prebuilt archives target Apple silicon, and CI
 tests macOS 15.
