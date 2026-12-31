@@ -8,6 +8,7 @@ pub mod bypass_audit;
 mod connect_attribution;
 mod identity;
 pub mod landlock;
+mod loopback;
 pub mod mxc;
 pub mod netns;
 pub mod resources;
@@ -66,6 +67,8 @@ enum ChildSetupErrorKind {
     CloseFileDescriptors = 11,
     Seccomp = 12,
     ParentDeathSignal = 13,
+    EnterPrivateLoopback = 14,
+    BringUpLoopback = 15,
 }
 
 impl ChildSetupErrorKind {
@@ -84,6 +87,10 @@ impl ChildSetupErrorKind {
             Self::CloseFileDescriptors => "close inherited file descriptors",
             Self::Seccomp => "apply seccomp",
             Self::ParentDeathSignal => "install parent-death guard",
+            Self::EnterPrivateLoopback => {
+                "enter private user and network namespaces for loopback mode (unprivileged user namespaces may be disabled or restricted on this host)"
+            }
+            Self::BringUpLoopback => "bring up lo in the private network namespace",
         }
     }
 
@@ -102,6 +109,8 @@ impl ChildSetupErrorKind {
             11 => Some(Self::CloseFileDescriptors),
             12 => Some(Self::Seccomp),
             13 => Some(Self::ParentDeathSignal),
+            14 => Some(Self::EnterPrivateLoopback),
+            15 => Some(Self::BringUpLoopback),
             _ => None,
         }
     }
@@ -706,6 +715,14 @@ impl LinuxSandbox {
                 "bubblewrap fallback cannot preserve proxy network semantics".into(),
             ));
         }
+        if matches!(
+            self.plan.network,
+            strategy::NetworkStrategy::PrivateLoopback
+        ) {
+            return Err(SandboxError::IsolationFailed(
+                "bubblewrap fallback cannot preserve loopback network semantics".into(),
+            ));
+        }
 
         let sandbox_id = self.config.id;
         let tmpdir_required = landlock::policy_uses_tmpdir(&self.config.policy.filesystem);
@@ -793,6 +810,7 @@ impl LinuxSandbox {
             | strategy::NetworkStrategy::BlockedByBubblewrap => bwrap::BubblewrapNetwork::Block,
             strategy::NetworkStrategy::AllowHost => bwrap::BubblewrapNetwork::AllowHost,
             strategy::NetworkStrategy::Proxy { .. } => unreachable!("proxy rejected above"),
+            strategy::NetworkStrategy::PrivateLoopback => unreachable!("loopback rejected above"),
         };
         let plan = match bwrap::build_plan(bwrap::BubblewrapPlanInput {
             filesystem: &self.config.policy.filesystem,
@@ -1487,6 +1505,9 @@ fn seccomp_options_for_network(
         | strategy::NetworkStrategy::BlockedByBubblewrap => {
             seccomp::SeccompOptions::deny_network_socket_domains()
         }
+        strategy::NetworkStrategy::PrivateLoopback => {
+            seccomp::SeccompOptions::deny_network_socket_domains_except_ip()
+        }
         strategy::NetworkStrategy::AllowHost | strategy::NetworkStrategy::Proxy { .. } => {
             seccomp::SeccompOptions::default()
         }
@@ -2119,6 +2140,11 @@ impl SandboxImpl for LinuxSandbox {
             }
         };
         let child_error_write_fd = child_error_pipe.write_fd;
+        let private_loopback = matches!(
+            self.plan.network,
+            strategy::NetworkStrategy::PrivateLoopback
+        )
+        .then(loopback::PrivateLoopback::for_current_ids);
         unsafe {
             cmd.pre_exec(move || {
                 // 1. Kill the sandbox child if its AXIS owner dies before normal cleanup.
@@ -2153,7 +2179,8 @@ impl SandboxImpl for LinuxSandbox {
                     libc::close(fd);
                 }
 
-                // 4. Enter network namespace (if created by parent).
+                // 4. Enter network namespace (if created by parent), or a
+                // private one with only loopback.
                 if let Some(fd) = netns_fd {
                     let ret = libc::setns(fd, libc::CLONE_NEWNET);
                     libc::close(fd);
@@ -2163,6 +2190,25 @@ impl SandboxImpl for LinuxSandbox {
                             ChildSetupErrorKind::EnterNetworkNamespace,
                             current_errno(),
                         ));
+                    }
+                }
+                if let Some(private_loopback) = &private_loopback {
+                    match private_loopback.enter() {
+                        Ok(()) => {}
+                        Err(loopback::LoopbackSetupError::EnterNamespaces(errno)) => {
+                            return Err(child_setup_error(
+                                child_error_write_fd,
+                                ChildSetupErrorKind::EnterPrivateLoopback,
+                                errno,
+                            ));
+                        }
+                        Err(loopback::LoopbackSetupError::BringUpLoopback(errno)) => {
+                            return Err(child_setup_error(
+                                child_error_write_fd,
+                                ChildSetupErrorKind::BringUpLoopback,
+                                errno,
+                            ));
+                        }
                     }
                 }
 
@@ -3778,6 +3824,10 @@ mod tests {
             )
             .denies_non_unix_socket_domains()
         );
+        assert!(
+            seccomp_options_for_network(&strategy::NetworkStrategy::PrivateLoopback, false)
+                .allows_only_unix_and_ip_socket_domains()
+        );
     }
 
     #[test]
@@ -4378,6 +4428,117 @@ mod tests {
         assert_eq!(code, 0, "bubblewrap fallback probe failed:\n{stderr}");
         assert!(workspace.path().join("bwrap-ok").exists());
         assert_eq!(std::fs::read_to_string(inherited_file_path).unwrap(), "");
+        sandbox.destroy().unwrap();
+    }
+
+    const REQUIRE_PRIVATE_LOOPBACK_ENV: &str = "AXIS_REQUIRE_PRIVATE_LOOPBACK_TESTS";
+
+    fn private_loopback_probe_python() -> &'static str {
+        r#"
+import errno, os, socket, sys
+
+host_port = int(os.environ["HOST_LOOPBACK_PORT"])
+results = []
+
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(("127.0.0.1", 0))
+server.listen(1)
+client = socket.create_connection(server.getsockname(), timeout=5)
+peer, _ = server.accept()
+client.sendall(b"ping")
+if peer.recv(4) != b"ping":
+    sys.exit("own loopback did not carry data")
+results.append("own-loopback-ok")
+
+try:
+    socket.create_connection(("127.0.0.1", host_port), timeout=5)
+    sys.exit("reached a listener on the host loopback")
+except ConnectionRefusedError:
+    results.append("host-loopback-refused")
+
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    udp.connect(("192.0.2.1", 9))
+    sys.exit("routed to an outside address")
+except OSError as e:
+    if e.errno != errno.ENETUNREACH:
+        raise
+    results.append("outside-unreachable")
+
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+    sys.exit("opened a netlink socket")
+except PermissionError:
+    results.append("netlink-denied")
+
+with open("loopback-probe", "w") as f:
+    f.write("\n".join(results) + "\n")
+"#
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gated_private_loopback_serves_locally_and_reaches_nothing_else() {
+        let required = std::env::var(REQUIRE_PRIVATE_LOOPBACK_ENV).as_deref() == Ok("1");
+        let skip = |reason: &str| {
+            assert!(!required, "{REQUIRE_PRIVATE_LOOPBACK_ENV}=1 but {reason}");
+            eprintln!("{reason} (test skipped)");
+        };
+        if !contract_landlock_available() {
+            return skip("Landlock ABI >= 3 unavailable");
+        }
+        let Some(python) =
+            find_on_path("python3").and_then(|path| std::fs::canonicalize(path).ok())
+        else {
+            return skip("python3 unavailable");
+        };
+
+        let host_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = host_listener.local_addr().unwrap().port();
+
+        let workspace = tempfile::tempdir().unwrap();
+        let id = SandboxId::new();
+        let mut sandbox = test_sandbox(id, workspace.path(), None);
+        sandbox.config.command = python.to_string_lossy().into_owned();
+        sandbox.config.args = vec!["-c".into(), private_loopback_probe_python().into()];
+        sandbox.config.capture_output = true;
+        sandbox.config.env = vec![("HOST_LOOPBACK_PORT".into(), host_port.to_string())];
+        sandbox.config.timeout_sec = Some(10);
+        sandbox.config.policy.network.mode = NetworkMode::Loopback;
+        sandbox.config.policy.filesystem = FilesystemPolicy {
+            read_only: runtime_read_only_paths_for(&python),
+            read_write: vec!["{workspace}".into()],
+            compatibility: Compatibility::HardRequirement,
+            ..Default::default()
+        };
+        sandbox.config.policy.process.cpu_rate_percent = 0;
+        sandbox.plan.network = strategy::NetworkStrategy::PrivateLoopback;
+        sandbox.plan.proxy = strategy::ProxyStrategy::None;
+        sandbox.plan.resources = strategy::ResourceStrategy::RlimitFallback {
+            memory_limit: false,
+            process_limit: strategy::ProcessLimitFallback::NotRequested,
+            cpu_limit: strategy::CpuLimitFallback::NotRequested,
+        };
+
+        if let Err(e) = SandboxImpl::start(&mut sandbox) {
+            let message = e.to_string();
+            let _ = sandbox.destroy();
+            if message.contains(ChildSetupErrorKind::EnterPrivateLoopback.label()) {
+                return skip(&format!(
+                    "unprivileged user namespaces unavailable: {message}"
+                ));
+            }
+            panic!("private loopback sandbox failed to start: {message}");
+        }
+        let code = SandboxImpl::wait(&mut sandbox).await.unwrap();
+        let stderr =
+            std::fs::read_to_string(workspace.path().join("stderr.log")).unwrap_or_default();
+
+        assert_eq!(code, 0, "private loopback probe failed:\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("loopback-probe")).unwrap(),
+            "own-loopback-ok\nhost-loopback-refused\noutside-unreachable\nnetlink-denied\n"
+        );
+        drop(host_listener);
         sandbox.destroy().unwrap();
     }
 

@@ -771,7 +771,18 @@ pub enum NetworkMode {
     Proxy,
     Block,
     Allow,
+    /// A private network namespace with nothing but `lo`: the workload can
+    /// serve and connect on its own loopback and reaches nothing else, not
+    /// even the host's loopback. Socket families other than unix, IPv4 and
+    /// IPv6 stay refused. Only the native Linux backend enforces it.
+    Loopback,
 }
+
+/// Why a backend config translator refuses `network.mode: loopback`: the
+/// native Linux backend enforces it with its own namespace setup, and no
+/// process, container or VM backend config can express it.
+pub const LOOPBACK_HAS_NO_BACKEND_CONFIG: &str =
+    "network.mode loopback is enforced only by the native Linux backend and has no backend config";
 
 /// A named group of endpoint rules with optional binary restrictions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1445,8 +1456,22 @@ network:
     }
 
     #[test]
+    fn parse_loopback_network_mode() {
+        let policy = Policy::from_yaml(
+            r#"
+version: 1
+name: loopback
+network:
+  mode: loopback
+"#,
+        )
+        .unwrap();
+        assert!(matches!(policy.network.mode, NetworkMode::Loopback));
+    }
+
+    #[test]
     fn reject_endpoint_policies_outside_proxy_mode() {
-        for mode in ["allow", "block"] {
+        for mode in ["allow", "block", "loopback"] {
             let yaml = format!(
                 r#"
 version: 1
@@ -1627,7 +1652,7 @@ inference:
 
     #[test]
     fn reject_credentials_without_proxy_mode() {
-        for mode in ["allow", "block"] {
+        for mode in ["allow", "block", "loopback"] {
             let yaml = format!(
                 r#"
 version: 1

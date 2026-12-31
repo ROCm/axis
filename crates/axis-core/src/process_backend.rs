@@ -339,7 +339,7 @@ pub fn build_process_backend_execution_spec(
         working_dir: launch.working_dir,
         environment: launch.environment,
         filesystem: process_filesystem_spec(policy),
-        network: process_network_spec(policy),
+        network: process_network_spec(policy)?,
         resources: ProcessBackendResourceSpec {
             max_processes: policy.process.effective_max_processes(),
             max_memory_mb: policy.process.max_memory_mb,
@@ -379,12 +379,19 @@ fn process_filesystem_spec(policy: &Policy) -> ProcessBackendFilesystemSpec {
     }
 }
 
-fn process_network_spec(policy: &Policy) -> ProcessBackendNetworkSpec {
-    ProcessBackendNetworkSpec {
+fn process_network_spec(
+    policy: &Policy,
+) -> Result<ProcessBackendNetworkSpec, ProcessBackendSpecError> {
+    Ok(ProcessBackendNetworkSpec {
         mode: match policy.network.mode {
             NetworkMode::Allow => ProcessBackendNetworkMode::Allow,
             NetworkMode::Block => ProcessBackendNetworkMode::Block,
             NetworkMode::Proxy => ProcessBackendNetworkMode::StrictProxy,
+            NetworkMode::Loopback => {
+                return Err(ProcessBackendSpecError::RejectedBeforeConfig(
+                    crate::policy::LOOPBACK_HAS_NO_BACKEND_CONFIG.into(),
+                ));
+            }
         },
         endpoint_policy_names: policy
             .network
@@ -397,7 +404,7 @@ fn process_network_spec(policy: &Policy) -> ProcessBackendNetworkSpec {
             .policies
             .iter()
             .any(|policy| !policy.binaries.is_empty()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -706,6 +713,26 @@ mod tests {
             ProcessBackendSpecError::RejectedBeforeConfig(_)
         ));
         assert!(err.to_string().contains("process.syscall_filtering"));
+    }
+
+    #[test]
+    fn process_execution_spec_refuses_loopback_network_on_every_mxc_backend() {
+        for backend in [
+            BackendCapabilityMapId::MxcLinuxBubblewrap,
+            BackendCapabilityMapId::MxcMacosSeatbelt,
+            BackendCapabilityMapId::MxcWindowsProcessContainer,
+        ] {
+            let err = build_process_backend_execution_spec(
+                &process_policy(NetworkMode::Loopback),
+                backend,
+                launch_options(),
+                &present_runtime_for_backend(backend),
+                &PlannerOptions::new(),
+            )
+            .unwrap_err();
+
+            assert!(err.to_string().contains("loopback"), "{backend:?}: {err}");
+        }
     }
 
     #[test]
