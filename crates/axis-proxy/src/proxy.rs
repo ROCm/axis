@@ -12,7 +12,7 @@
 //! 4. If allowed, relay bytes; optionally run leak detection
 //! 5. Log decision via OCSF audit
 
-use axis_core::audit::AuditLog;
+use axis_core::audit::{AuditEvent, AuditLog, BroadcastSink, TracingSink};
 use axis_core::connect_attribution::{
     ConnectAttributionError, ConnectAttributionRecord, ConnectAttributionStore,
     policy_requires_connect_attribution,
@@ -90,6 +90,8 @@ pub struct ProxyConfig {
     pub enable_identity_diagnostics: bool,
     /// Optional benchmark timing channel. Normal runtime paths leave this unset.
     pub timing_tx: Option<mpsc::UnboundedSender<ProxyTimingEvent>>,
+    /// Optional structured audit channel. Tracing remains enabled when unset.
+    pub audit_tx: Option<tokio::sync::broadcast::Sender<AuditEvent>>,
     /// Linux only: serve every client of a loopback listener. Tests and
     /// benchmarks set this. Otherwise a loopback listener serves only the
     /// processes of the sandbox registered on `AxisProxy::sandbox_process_peer`.
@@ -283,11 +285,16 @@ impl AxisProxy {
             .clone()
             .map(|budget| InferenceBudget::new(budget, inference_hosts))
             .transpose()?;
+        let mut audit_log = AuditLog::new();
+        audit_log.add_sink(Box::new(TracingSink));
+        if let Some(tx) = config.audit_tx.clone() {
+            audit_log.add_sink(Box::new(BroadcastSink::new(tx)));
+        }
 
         let state = Arc::new(Mutex::new(ProxyState {
             policy_engine,
             tofu_store: TofuStore::new(),
-            audit_log: AuditLog::new(),
+            audit_log,
             leak_detector,
             credential_injector,
             connect_attribution: config.connect_attribution.clone(),
@@ -1808,6 +1815,7 @@ network:
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: true,
         };
         let mut proxy = AxisProxy::new(config).unwrap();
@@ -2189,6 +2197,7 @@ network:
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: true,
         };
         let proxy = AxisProxy::new(config);
@@ -2211,6 +2220,7 @@ network:
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: false,
         })
         .unwrap();
@@ -2285,6 +2295,7 @@ network:
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: true,
         };
 
@@ -2318,6 +2329,7 @@ network:
             connect_attribution: None,
             enable_identity_diagnostics: false,
             timing_tx: None,
+            audit_tx: None,
             unauthenticated_loopback: true,
         };
         let proxy = AxisProxy::new(config).unwrap();

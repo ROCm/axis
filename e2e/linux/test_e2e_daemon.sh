@@ -337,7 +337,7 @@ else
     fi
 
     if [ -n "$sleep_pid" ] && ! pid_alive "$sleep_pid"; then
-        pass "destroy terminates sandbox process tree"
+        pass "AXRT-LIFE-A/explicit-destroy: destroy terminates sandbox process tree"
     else
         fail "destroy terminates sandbox process tree"
         cleanup_pid_if_alive "$sleep_pid"
@@ -372,7 +372,7 @@ else
         axis_cli destroy "$timeout_id" >/dev/null 2>&1 || true
     fi
     if [ -n "$timeout_pid" ] && ! pid_alive "$timeout_pid"; then
-        pass "timeout terminates sandbox process tree"
+        pass "AXRT-LIFE-A/timeout: timeout terminates sandbox process tree"
     else
         fail "timeout terminates sandbox process tree"
         cleanup_pid_if_alive "$timeout_pid"
@@ -460,7 +460,7 @@ else
     fi
 
     if wait_for_pid_exit "$crash_pid" 60; then
-        pass "daemon hard crash terminates sandbox process tree"
+        pass "AXRT-LIFE-A/daemon-death: daemon hard crash terminates sandbox process tree"
     else
         fail "daemon hard crash terminates sandbox process tree"
         cleanup_pid_if_alive "$crash_pid"
