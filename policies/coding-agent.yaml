@@ -79,6 +79,3 @@ inference:
 amd:
   gpu_passthrough: false
   npu_policy_offload: false
-  apex_memory_policy:
-    allow_overcommit: true
-    max_vram_mb: 16384

@@ -187,6 +187,24 @@ fn committed_agent_policy_directory_contains_only_tested_fixtures() {
 }
 
 #[test]
+fn every_bundled_policy_validates() {
+    let mut checked = 0;
+    for dir in ["policies", "policies/agents"] {
+        for entry in std::fs::read_dir(repo_root().join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "yaml") {
+                load_policy(&relative_to_repo(&path));
+                checked += 1;
+            }
+        }
+    }
+    assert!(
+        checked > AGENT_FIXTURES.len(),
+        "only {checked} policies found"
+    );
+}
+
+#[test]
 fn coding_agent_inference_policy_uses_supported_local_route_without_raw_secrets() {
     let policy = load_policy("policies/coding-agent.yaml");
     let local = policy

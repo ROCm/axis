@@ -827,6 +827,16 @@ fn requirements_for_policy(
             &CapabilitySupport::unsupported("not enforced yet by the HIP Remote GPU worker"),
         );
     }
+    if let Some(amd) = &policy.amd {
+        for control in amd.unenforced_controls() {
+            push(
+                &mut requirements,
+                PolicySurface::Gpu,
+                control,
+                &CapabilitySupport::unsupported("not enforced yet by any AXIS backend"),
+            );
+        }
+    }
 
     push(
         &mut requirements,

@@ -387,6 +387,11 @@ Required behavior:
   compute timeouts, HIP API allow/deny lists, and Unix-socket transport) are
   `Unsupported` on every backend and are rejected before launch when the
   policy enables the GPU.
+- `amd.apex_memory_policy.max_vram_mb` and
+  `amd.apex_memory_policy.allow_overcommit` (any value, including `0` and
+  `false`), and `amd.npu_policy_offload: true`, are not enforced by any
+  backend yet. They are `Unsupported` on every backend and are rejected before
+  launch, whatever `amd.gpu_passthrough` says.
 
 ## Resource Semantics
 

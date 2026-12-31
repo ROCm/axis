@@ -82,6 +82,9 @@ impl Policy {
         self.network.validate()?;
         self.validate_proxy_features()?;
         self.gpu.validate()?;
+        if let Some(amd) = &self.amd {
+            amd.validate()?;
+        }
         Ok(())
     }
 
@@ -1036,6 +1039,10 @@ pub enum ExhaustAction {
 }
 
 /// AMD hardware-specific policy extensions.
+///
+/// Only `gpu_passthrough` is implemented. No backend enforces the other
+/// fields, so [`AmdPolicy::validate`] rejects a policy that requests any of
+/// them, whatever `gpu_passthrough` says.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmdPolicy {
@@ -1046,18 +1053,58 @@ pub struct AmdPolicy {
     #[serde(default)]
     pub gpu_passthrough: bool,
 
+    /// Not implemented; `true` is rejected. `false` is what happens anyway.
     #[serde(default)]
     pub npu_policy_offload: bool,
 
+    /// Memory limits that no backend enforces yet; see [`ApexMemoryPolicy`].
     #[serde(default)]
     pub apex_memory_policy: Option<ApexMemoryPolicy>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AmdPolicy {
+    /// Reject AMD controls that AXIS cannot enforce yet.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let unenforced = self.unenforced_controls();
+        if unenforced.is_empty() {
+            return Ok(());
+        }
+        Err(PolicyError::ValidationError(format!(
+            "amd settings not enforced yet by any AXIS backend must be removed from the policy: {}",
+            unenforced.join(", ")
+        )))
+    }
+
+    /// Requested AMD controls that AXIS does not enforce yet.
+    ///
+    /// Shared by policy validation and the capability planner so both reject
+    /// exactly the same fields.
+    pub fn unenforced_controls(&self) -> Vec<&'static str> {
+        let mut unenforced = Vec::new();
+        if self.npu_policy_offload {
+            unenforced.push("amd.npu_policy_offload: true");
+        }
+        if let Some(memory) = &self.apex_memory_policy {
+            if memory.allow_overcommit.is_some() {
+                unenforced.push("amd.apex_memory_policy.allow_overcommit");
+            }
+            if memory.max_vram_mb.is_some() {
+                unenforced.push("amd.apex_memory_policy.max_vram_mb");
+            }
+        }
+        unenforced
+    }
+}
+
+/// GPU memory limits. None is enforced yet, so setting either field to any
+/// value is rejected.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApexMemoryPolicy {
+    /// An `Option` so that an explicit `false`, which reads as a restriction,
+    /// is rejected instead of looking like an omitted field.
     #[serde(default)]
-    pub allow_overcommit: bool,
+    pub allow_overcommit: Option<bool>,
 
     #[serde(default)]
     pub max_vram_mb: Option<u64>,
@@ -1273,9 +1320,6 @@ inference:
 amd:
   gpu_passthrough: true
   npu_policy_offload: false
-  apex_memory_policy:
-    allow_overcommit: true
-    max_vram_mb: 16384
 "#;
 
     #[test]
@@ -1311,10 +1355,7 @@ amd:
         let amd = policy.amd.as_ref().unwrap();
         assert!(amd.gpu_passthrough);
         assert!(!amd.npu_policy_offload);
-        assert_eq!(
-            amd.apex_memory_policy.as_ref().unwrap().max_vram_mb,
-            Some(16384)
-        );
+        assert!(amd.apex_memory_policy.is_none());
     }
 
     #[test]
@@ -1570,6 +1611,74 @@ gpu:
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn reject_unenforced_amd_controls() {
+        const NPU: &str = "amd.npu_policy_offload: true";
+        const OVERCOMMIT: &str = "amd.apex_memory_policy.allow_overcommit";
+        const VRAM: &str = "amd.apex_memory_policy.max_vram_mb";
+        let cases: [(&str, &[&str]); 7] = [
+            ("npu_policy_offload: true", &[NPU]),
+            ("apex_memory_policy: {max_vram_mb: 16384}", &[VRAM]),
+            ("apex_memory_policy: {max_vram_mb: 0}", &[VRAM]),
+            (
+                "apex_memory_policy: {allow_overcommit: true}",
+                &[OVERCOMMIT],
+            ),
+            (
+                "apex_memory_policy: {allow_overcommit: false}",
+                &[OVERCOMMIT],
+            ),
+            (
+                "apex_memory_policy: {allow_overcommit: true, max_vram_mb: 16384}",
+                &[OVERCOMMIT, VRAM],
+            ),
+            (
+                "npu_policy_offload: true\n  apex_memory_policy: {allow_overcommit: false, max_vram_mb: 1}",
+                &[NPU, OVERCOMMIT, VRAM],
+            ),
+        ];
+
+        for (controls, fields) in cases {
+            for passthrough in [false, true] {
+                let yaml = format!(
+                    "version: 1\nname: amd-unenforced\namd:\n  gpu_passthrough: {passthrough}\n  {controls}\n"
+                );
+                let err = Policy::from_yaml(&yaml)
+                    .expect_err(&format!("accepted {controls}"))
+                    .to_string();
+                assert_eq!(
+                    err,
+                    format!(
+                        "policy validation failed: amd settings not enforced yet by any AXIS backend must be removed from the policy: {}",
+                        fields.join(", ")
+                    ),
+                    "{controls}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn amd_section_without_unenforced_controls_is_accepted() {
+        for body in [
+            "amd:\n",
+            "amd:\n  gpu_passthrough: true\n",
+            "amd:\n  gpu_passthrough: false\n  npu_policy_offload: false\n",
+            // What is left after removing only the rejected lines.
+            "amd:\n  gpu_passthrough: true\n  apex_memory_policy:\n",
+            // A key without a value sets nothing.
+            "amd:\n  apex_memory_policy:\n    allow_overcommit:\n    max_vram_mb:\n",
+        ] {
+            let policy =
+                Policy::from_yaml(&format!("version: 1\nname: amd-accepted\n{body}")).unwrap();
+            assert_eq!(
+                policy.amd.is_some_and(|amd| amd.gpu_passthrough),
+                body.contains("gpu_passthrough: true"),
+                "{body}"
+            );
+        }
     }
 
     #[test]
