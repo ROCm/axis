@@ -1263,8 +1263,8 @@ mod tests {
     #[cfg(unix)]
     use axis_core::policy::SshKeySpec;
     use axis_core::policy::{
-        FilesystemPolicy, GpuPolicy, InferencePolicy, NetworkMode, NetworkPolicy, ProcessPolicy,
-        RuntimeProvider, SshPolicy,
+        AmdPolicy, ApexMemoryPolicy, FilesystemPolicy, GpuPolicy, InferencePolicy, NetworkMode,
+        NetworkPolicy, ProcessPolicy, RuntimeProvider, SshPolicy,
     };
     use std::path::Path;
 
@@ -1340,6 +1340,47 @@ mod tests {
 
         assert!(matches!(err, SandboxError::CreationFailed(_)));
         assert!(err.to_string().contains("cpu_rate_percent"));
+    }
+
+    /// Every provider is checked because only the MXC launch paths consult the
+    /// planner; the others rely on this validation alone.
+    #[test]
+    fn create_rejects_unenforced_amd_limits_built_in_code_for_every_provider() {
+        for provider in [
+            RuntimeProvider::Auto,
+            RuntimeProvider::Mxc,
+            RuntimeProvider::AxisNative,
+            RuntimeProvider::Vxn,
+        ] {
+            for create in [Sandbox::create, Sandbox::create_for_exec] {
+                let mut config = test_config();
+                config.policy.runtime.provider = provider;
+                config.policy.amd = Some(AmdPolicy {
+                    gpu_passthrough: false,
+                    npu_policy_offload: false,
+                    apex_memory_policy: Some(ApexMemoryPolicy {
+                        allow_overcommit: None,
+                        max_vram_mb: Some(16384),
+                    }),
+                });
+                // Other platforms refuse a provider they lack before validation.
+                if cfg!(not(target_os = "linux"))
+                    && platform_backend_for_policy(&config.policy).is_err()
+                {
+                    continue;
+                }
+
+                let err = match create(config) {
+                    Ok(_) => panic!("{provider:?} accepted an unenforced VRAM limit"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(
+                    err.contains("invalid sandbox policy")
+                        && err.contains("amd.apex_memory_policy.max_vram_mb"),
+                    "{provider:?}: {err}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]

@@ -111,8 +111,8 @@ in-guest identity mapping (`run_as_user`) and a network endpoint allowlist are
 policy that sets `blocked_syscalls` or `run_as_user` rather than running
 without it. Network endpoint rules need `network.mode: proxy`, which the vxn
 backend also refuses. The vxn backend does not read `process.identity`,
-`filesystem.workspace_read_only`, `gpu.enabled` or the `amd` section, so none
-of them has any effect under vxn; this list is not exhaustive. The filesystem
+`filesystem.workspace_read_only`, `gpu.enabled` or `amd.gpu_passthrough`, so
+none of them has any effect under vxn; this list is not exhaustive. The filesystem
 view is also not tamper-resistant yet: the in-guest seccomp layer that would
 deny `mount`/`umount` is not implemented, so a workload with root in the guest
 may be able to undo it.
